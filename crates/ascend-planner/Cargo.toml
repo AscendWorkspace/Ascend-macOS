@@ -1,0 +1,10 @@
+[package]
+name = "ascend-planner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ascend-core.workspace = true
+chrono.workspace = true
+

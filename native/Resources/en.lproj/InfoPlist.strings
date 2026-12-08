@@ -1,0 +1,5 @@
+"NSCameraUsageDescription" = "ASCEND uses the camera to count focus time only while you are present. Video is processed on this Mac and is not recorded.";
+"NSAppleEventsUsageDescription" = "ASCEND checks the active browser tab to apply your website rules to the focus timer.";
+
+"NSMicrophoneUsageDescription" = "ASCEND uses the microphone only when dictation is active.";
+"NSSpeechRecognitionUsageDescription" = "ASCEND transcribes speech into an editable prompt using Apple speech recognition.";

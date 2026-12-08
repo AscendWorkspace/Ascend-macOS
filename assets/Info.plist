@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>ASCEND</string>
+	<key>CFBundleExecutable</key>
+	<string>ASCEND</string>
+	<key>CFBundleIconFile</key>
+	<string>ASCEND-AppIcon.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.ascend.desktop</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.ascend.desktop.notification-route</string>
+			<key>CFBundleURLSchemes</key>
+			<array><string>ascend-notification</string></array>
+		</dict>
+	</array>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>ru</string>
+	</array>
+	<key>CFBundleName</key>
+	<string>ASCEND</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.10.1</string>
+	<key>CFBundleVersion</key>
+	<string>32</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>ASCEND contributors</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ASCEND uses the microphone only when you activate voice input.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>ASCEND transcribes your speech into an editable AI prompt using Apple speech recognition.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>ASCEND uses the camera to count focus time only while you are present. Video is processed on this Mac and is not recorded.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>ASCEND checks the active browser tab to apply your website rules to the focus timer.</string>
+</dict>
+</plist>

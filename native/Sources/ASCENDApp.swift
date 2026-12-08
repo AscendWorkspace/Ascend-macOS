@@ -1,0 +1,1673 @@
+import AppKit
+import Combine
+import SwiftUI
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+  fileprivate var tray: TrayController?
+  static weak var store: Store?
+  static weak var ai: AIService?
+  static weak var notifications: Notifications?
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    guard UserDefaults.standard.object(forKey: "runInBackground") != nil else { return false }
+    return !UserDefaults.standard.bool(forKey: "runInBackground")
+  }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard let store = Self.store else { return .terminateNow }
+    DispatchQueue.main.async {
+      store.presence.end()
+      let finish = { store.prepareToTerminate { sender.reply(toApplicationShouldTerminate: true) } }
+      let flushAI: () -> Void = {
+        Task { @MainActor in
+          await Self.ai?.prepareToTerminate()
+          finish()
+        }
+      }
+      if let notifications = Self.notifications {
+        notifications.prepareToTerminate(completion: flushAI)
+      } else {
+        flushAI()
+      }
+    }
+    return .terminateLater
+  }
+  func applicationWillTerminate(_ notification: Notification) {
+    MainActor.assumeIsolated { Self.store?.shutdown() }
+  }
+}
+
+@main struct ASCENDApp: App {
+  @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+  @StateObject private var store = Store()
+  @StateObject private var ai = AIService()
+  @StateObject private var notifications = Notifications()
+  @StateObject private var systemAppearance = SystemAppearance()
+  @AppStorage("appearance") private var appearance = "system"
+  @AppStorage("language") private var language = "system"
+  private var colorScheme: ColorScheme { systemAppearance.resolved(appearance) }
+  var body: some Scene {
+    Window("ASCEND", id: "main") {
+      RootView().environmentObject(ai).environmentObject(store).environmentObject(notifications).environmentObject(store.presence)
+        .environmentObject(store.sessionTime)
+        .modifier(WorkspaceAppearance(scheme: colorScheme))
+        .background(TrayInstallation { open in
+          if delegate.tray == nil { delegate.tray = TrayController(store: store, openMain: open) }
+        })
+        .toggleStyle(TrailingSwitchStyle())
+        .onAppear {
+          UserDefaults.standard.removeObject(forKey: "style")
+          AppDelegate.store = store
+          AppDelegate.ai = ai
+          AppDelegate.notifications = notifications
+          ai.onResponseReady = { [weak notifications = notifications] needsConfirmation in
+            notifications?.sendAIResponse(needsConfirmation: needsConfirmation)
+          }
+        }
+        .onReceive(store.$aiWorkspace) { ai.attach(to: store, workspace: $0) }
+        .onOpenURL { notifications.openRoute($0) }
+        .environment(\.locale, AppLanguage.resolved(language).locale)
+    }
+    .defaultSize(width: 1120, height: 760)
+    .windowResizability(.contentMinSize)
+    .windowStyle(.hiddenTitleBar)
+    .commands {
+      CommandGroup(after: .newItem) {
+        Button(L("New quest…")) { store.newQuest() }
+        Button(L("New skill…")) { store.sheet = .skill }
+        Button(L("New journal entry…")) { store.sheet = .journal }
+          .disabled(store.state?.settings.onboarded != true || store.sheet != nil)
+      }
+      WorkspaceSearchCommands(store: store)
+    }
+    Settings {
+      SettingsView().environmentObject(ai).environmentObject(store).environmentObject(notifications).environmentObject(store.presence)
+        .modifier(WorkspaceAppearance(scheme: colorScheme))
+        .toggleStyle(TrailingSwitchStyle())
+        .environment(\.locale, AppLanguage.resolved(language).locale)
+        .frame(width: 680, height: 700)
+    }
+
+  }
+}
+
+private struct WorkspaceSearchKey: FocusedValueKey {
+  typealias Value = () -> Void
+}
+
+private extension FocusedValues {
+  var workspaceSearch: (() -> Void)? {
+    get { self[WorkspaceSearchKey.self] }
+    set { self[WorkspaceSearchKey.self] = newValue }
+  }
+}
+
+private struct WorkspaceSearchCommands: Commands {
+  @FocusedValue(\.workspaceSearch) private var search
+  @AppStorage("shortcutsEnabled") private var shortcutsEnabled = true
+  @ObservedObject var store: Store
+
+  var body: some Commands {
+    CommandGroup(after: .textEditing) {
+      Button(L("Search")) { search?() }
+        .keyboardShortcut("f", modifiers: .command)
+        .disabled(!shortcutsEnabled || search == nil || store.sheet != nil
+          || store.preview != nil || store.error != nil)
+    }
+  }
+}
+
+private struct TrayInstallation: View {
+  @Environment(\.openWindow) private var openWindow
+  let install: (@escaping () -> Void) -> Void
+  var body: some View {
+    Color.clear.onAppear { install { openWindow(id: "main") } }
+  }
+}
+
+@MainActor private final class TrayController: NSObject {
+  private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+  private let popover = NSPopover()
+  private var subscription: AnyCancellable?
+
+  init(store: Store, openMain: @escaping () -> Void) {
+    super.init()
+    popover.behavior = .transient
+    let content = TrayContent { [weak self] in
+      self?.popover.performClose(nil)
+      openMain()
+      NSApp.activate(ignoringOtherApps: true)
+    }.environmentObject(store).environmentObject(store.sessionTime)
+    popover.contentViewController = NSHostingController(rootView: content)
+    item.button?.target = self
+    item.button?.action = #selector(toggle)
+    item.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+    if let url = Bundle.main.url(forResource: "ASCEND-MenuBar", withExtension: "png"),
+       let image = NSImage(contentsOf: url) {
+      image.size = NSSize(width: 22, height: 22)
+      image.isTemplate = false
+      item.button?.image = image
+      item.button?.imagePosition = .imageLeading
+    }
+    subscription = store.$stateSnapshot.combineLatest(store.sessionTime.$elapsedSeconds)
+      .sink { [weak self] snapshot, seconds in
+        let time = menuBarClock(snapshot?.active, seconds: seconds)
+        self?.item.button?.title = time
+        self?.item.button?.toolTip = "ASCEND · " + L(SessionMotionState(snapshot?.active).rawValue)
+      }
+  }
+
+  @objc private func toggle() {
+    guard let button = item.button else { return }
+    let motion = UserDefaults.standard.string(forKey: "motionEffects").flatMap(MotionPreference.init(rawValue:)) ?? .system
+    popover.animates = motion.allowsAnimation(systemReduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    if popover.isShown { popover.performClose(nil) }
+    else { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
+  }
+}
+
+private struct TrayContent: View {
+  @StateObject private var systemAppearance = SystemAppearance()
+  @AppStorage("appearance") private var appearance = "system"
+  @AppStorage("language") private var language = "system"
+  let showMain: () -> Void
+
+  var body: some View {
+    TrayMenu(showMain: showMain)
+      .modifier(WorkspaceAppearance(scheme: systemAppearance.resolved(appearance)))
+      .environment(\.locale, AppLanguage.resolved(language).locale)
+  }
+}
+
+struct TrayMenu: View {
+  @EnvironmentObject var store: Store
+  let showMain: () -> Void
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if let state = store.stateSnapshot, let summary = store.summary {
+        TraySession(quest: DashboardPractice(state: state, summary: summary).timerQuest,
+                    active: state.active, showMain: showMain)
+      } else if store.engineUnavailable || store.error != nil {
+        Text("Engine unavailable")
+      } else {
+        ProgressView().controlSize(.small)
+      }
+      Divider()
+      HStack {
+        Button("Open ASCEND", action: showMain)
+        Spacer()
+        Menu {
+          Button("New quest…") {
+            store.newQuest()
+            showMain()
+          }.disabled(store.state?.settings.onboarded != true || store.sheet != nil)
+          Divider()
+          Button("Quit ASCEND") { NSApp.terminate(nil) }
+        } label: { Image(systemName: "ellipsis.circle") }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .accessibilityLabel("More options")
+      }.buttonStyle(.borderless)
+    }
+    .padding(16)
+    .frame(width: 350)
+  }
+}
+
+private struct TraySession: View {
+  @EnvironmentObject private var store: Store
+  @EnvironmentObject private var sessionTime: SessionClockState
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @AppStorage("motionEffects") private var motion = MotionPreference.system
+  let quest: Quest?
+  let active: ActiveSession?
+  let showMain: () -> Void
+
+  var body: some View {
+    let elapsed = active == nil ? 0 : sessionTime.elapsedSeconds
+    let phase = SessionMotionState(active)
+    HStack(spacing: 12) {
+      TrayOrb(state: phase, progress: sessionFraction(elapsed, plan: Double(quest?.estimate_minutes ?? 0) * 60),
+              animate: motion.allowsAnimation(systemReduced: reduceMotion) && !store.engineUnavailable)
+        .frame(width: 84, height: 84)
+        .accessibilityHidden(true).allowsHitTesting(false)
+      VStack(alignment: .leading, spacing: 4) {
+        Text(verbatim: quest?.title ?? L("Nothing to practice yet"))
+          .font(.headline).lineLimit(2)
+        Text(verbatim: sessionClock(elapsed))
+          .font(.system(size: 27, weight: .medium)).monospacedDigit()
+        if store.engineUnavailable || active != nil {
+          Text(verbatim: L(store.engineUnavailable ? "Engine unavailable" : phase.rawValue))
+            .font(.caption).foregroundStyle(.secondary)
+        } else if let quest {
+          Text(verbatim: L("%d min planned", quest.estimate_minutes))
+            .font(.caption).foregroundStyle(.secondary)
+        }
+      }
+    }
+    Group {
+      if let active {
+        SessionControls(active: active, onFinish: showMain).id(active.id)
+      } else if let quest {
+        Button {
+          store.startSession(quest.id)
+          if store.strictLogging { showMain() }
+        } label: {
+          Label(L("Start"), systemImage: "play.fill")
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!store.available(quest) || !store.canStart)
+      } else if store.state?.settings.onboarded == true {
+        Button("New quest…") {
+          store.newQuest()
+          showMain()
+        }
+      }
+    }.disabled(store.busy || store.engineUnavailable || store.sheet != nil)
+  }
+}
+
+/// A small, noninteractive projection of the dashboard particles. Drawing
+/// directly into the menu window also works when it has no Metal drawable.
+private struct TrayOrb: View {
+  let state: SessionMotionState
+  let progress: Double
+  let animate: Bool
+  @State private var appeared = Date()
+
+  var body: some View {
+    TimelineView(.animation(minimumInterval: 1.0 / 15, paused: !animate)) { frame in
+      let parameters = OrbParameters(state)
+      let age = animate ? max(0, frame.date.timeIntervalSince(appeared)) : 0
+      let phase = 0.37 + age * parameters.velocity
+      Canvas { context, size in
+        let projection = OrbProjection(phase: phase, cosine: cos(phase), sine: sin(phase),
+          parameters: parameters, pulse: 0, wavePhase: 0, progress: progress, deformation: .neutral)
+        let scale = min(size.width, size.height) * 0.40
+        for index in stride(from: 0, to: OrbParticle.cloud.count, by: 3) {
+          let point = OrbParticle.cloud[index].project(projection)
+          let radius = max(0.44, point.radius * 0.85)
+          let dot = CGRect(x: size.width / 2 + point.x * scale - radius,
+                           y: size.height / 2 - point.y * scale - radius,
+                           width: 2 * radius, height: 2 * radius)
+          context.opacity = 0.20 + 0.80 * point.alpha
+          context.fill(Path(ellipseIn: dot), with: .foreground)
+        }
+      }
+    }
+    .onAppear { appeared = Date() }
+  }
+}
+
+private enum WindowTool: String, Identifiable {
+  case newQuest, newSkill, deleteSkills, cancelEdit, selectSkills,
+    settings, skillTree, milestones
+  var id: String { rawValue }
+  var symbol: String {
+    switch self {
+    case .newQuest, .newSkill: "plus"
+    case .deleteSkills: "trash"
+    case .cancelEdit: "xmark"
+    case .selectSkills: "checkmark.circle"
+    case .settings: "gearshape"
+    case .skillTree: "point.3.filled.connected.trianglepath.dotted"
+    case .milestones: "checkmark.seal"
+    }
+  }
+  var help: String {
+    switch self {
+    case .newQuest: "New quest"
+    case .newSkill: "New skill"
+    case .deleteSkills: "Delete skill"
+    case .cancelEdit: "Cancel"
+    case .selectSkills: "Select skills"
+    case .settings: "Settings"
+    case .skillTree: "Skill tree"
+    case .milestones: "Milestones"
+    }
+  }
+}
+
+@MainActor private func windowTools(_ store: Store) -> [WindowTool] {
+  switch store.page ?? .dashboard {
+  case .quests: [.newQuest]
+  case .skills:
+    store.skillEditing ? [.deleteSkills, .cancelEdit] : [.skillTree, .newSkill, .selectSkills]
+  case .character: [.milestones, .settings]
+  case .dashboard, .balance, .journal, .analytics, .settings: []
+  case .skillTree: store.questTreeSkill == nil ? [.newSkill] : [.newQuest]
+  }
+}
+
+struct WindowToolbar: View {
+  @EnvironmentObject var store: Store
+
+  var body: some View {
+    let tools = windowTools(store)
+    if #available(macOS 26, *) {
+      LiquidWindowToolbar(tools: tools)
+    } else {
+      HStack(spacing: 8) {
+        ForEach(tools) { tool in
+          WindowToolButton(tool: tool)
+        }
+      }
+    }
+  }
+}
+
+@available(macOS 26, *)
+struct GlassIconButton: View {
+  @Environment(\.isEnabled) private var enabled
+  @Environment(\.colorScheme) private var scheme
+  let symbol: String
+  let title: LocalizedStringKey
+  var shortcut: KeyboardShortcut? = nil
+  let action: () -> Void
+
+  var body: some View {
+    LiquidGlassPlate(circular: true, leadingPad: 0, verticalPad: 0, allowsDrag: enabled) { dragged in
+      Button {
+        if !dragged { action() }
+      } label: {
+        Image(systemName: symbol)
+          .font(.system(size: 15, weight: .medium))
+          .foregroundStyle(AppChrome.controlInk(scheme: scheme).opacity(enabled ? 1 : 0.36))
+          .frame(width: WorkspaceHeaderLayout.controlSize, height: WorkspaceHeaderLayout.controlSize)
+          .background {
+            if scheme == .light {
+              Circle().fill(AppChrome.inputSurface(scheme: scheme).opacity(0.86))
+                .overlay { Circle().strokeBorder(AppChrome.controlStroke(scheme: scheme)).allowsHitTesting(false) }
+            }
+          }
+          .contentShape(Circle())
+      }
+      .buttonStyle(.plain)
+      .keyboardShortcut(shortcut)
+      .help(title)
+      .accessibilityLabel(title)
+    }
+  }
+}
+
+@available(macOS 26, *)
+private struct LiquidWindowToolbar: View {
+  let tools: [WindowTool]
+  var body: some View {
+    if tools.isEmpty {
+      EmptyView()
+    } else {
+      glass
+    }
+  }
+  private var glass: some View {
+    LiquidGlassPlate(circular: tools.count <= 1, leadingPad: 0, verticalPad: 0) { dragged in
+      HStack(spacing: 0) {
+        ForEach(Array(tools.enumerated()), id: \.element.id) { index, tool in
+          WindowToolButton(
+            tool: tool,
+            acceptClick: !dragged,
+            leading: tools.count > 1 && index == 0 ? 4 : 0,
+            trailing: tools.count > 1 && index == tools.count - 1 ? 4 : 0,
+            circular: tools.count == 1
+          )
+        }
+      }
+    }
+    .animation(.smooth(duration: 0.35), value: tools.map(\.id))
+  }
+}
+
+@available(macOS 26, *)
+struct LiquidGlassPlate<Content: View>: View {
+  var circular: Bool
+  var leadingPad: CGFloat = 28
+  var trailingPad: CGFloat = 0
+  var verticalPad: CGFloat = 28
+  var allowsDrag = true
+  @ViewBuilder var content: (Bool) -> Content
+  @State private var stretch = CGSize.zero
+  @State private var lift: CGFloat = 0
+  @State private var touch = CGPoint.zero
+  @State private var highlight: CGFloat = 0
+  @State private var glassSize = CGSize(
+    width: WorkspaceHeaderLayout.controlSize, height: WorkspaceHeaderLayout.controlSize)
+  @State private var dragged = false
+  private var hitShape: AnyShape {
+    circular ? AnyShape(Circle()) : AnyShape(Capsule())
+  }
+  private static var liftOn: Animation {
+    .spring(Spring(mass: 1.36, stiffness: 568, damping: 39.7))
+  }
+  private static var liftOff: Animation {
+    .spring(Spring(mass: 2, stiffness: 460, damping: 21.8))
+  }
+  var body: some View {
+    let shape = glassTransform(size: glassSize, stretch: stretch)
+    let side = WorkspaceHeaderLayout.controlSize
+    let cluster = content(dragged)
+      .frame(width: circular ? side : nil, height: side)
+      .fixedSize()
+      .background { hitShape.fill(Color.primary.opacity(0.001)) }
+      .contentShape(hitShape)
+      .overlay {
+        Circle()
+          .fill(
+            RadialGradient(
+              colors: [Color.white.opacity(0.5), Color.white.opacity(0)],
+              center: .center, startRadius: 0, endRadius: 150
+            )
+          )
+          .frame(width: 300, height: 300)
+          .position(touch)
+          .opacity(highlight * 0.1)
+          .allowsHitTesting(false)
+      }
+      .simultaneousGesture(pullGesture, including: allowsDrag ? .all : .subviews)
+    Group {
+      if circular {
+        cluster.glassEffect(.regular.interactive(), in: Circle())
+      } else {
+        cluster.glassEffect(.regular.interactive(), in: Capsule())
+      }
+    }
+    .onGeometryChange(for: CGSize.self, of: \.size) { glassSize = $0 }
+    .onChange(of: allowsDrag) { enabled in
+      guard !enabled else { return }
+      stretch = .zero
+      lift = 0
+      highlight = 0
+      dragged = false
+    }
+    .scaleEffect(x: shape.sx, y: shape.sy)
+    .offset(x: shape.tx, y: shape.ty)
+    .padding(.leading, leadingPad)
+    .padding(.trailing, trailingPad)
+    .padding(.vertical, verticalPad)
+  }
+  private var pullGesture: some Gesture {
+    DragGesture(minimumDistance: 0)
+      .onChanged { value in
+        let dx = value.translation.width
+        let dy = value.translation.height
+        if hypot(dx, dy) > 6 { dragged = true }
+        touch = value.location
+        if lift == 0 {
+          withAnimation(Self.liftOn) { lift = 1 }
+          withAnimation(.easeOut(duration: 0.12)) { highlight = 1 }
+        } else if hypot(dx, dy) > 1 {
+          var transaction = Transaction()
+          transaction.disablesAnimations = true
+          withTransaction(transaction) { lift = 1 }
+        }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+          stretch = CGSize(width: dx, height: dy)
+        }
+      }
+      .onEnded { _ in
+        withAnimation(Self.liftOff) {
+          lift = 0
+          stretch = .zero
+        }
+        withAnimation(.easeInOut(duration: 0.22)) { highlight = 0 }
+        DispatchQueue.main.async { dragged = false }
+      }
+  }
+}
+
+/// Telegram `TouchEffect` drag curve, without the press scale that grows the control.
+private func glassTransform(size: CGSize, stretch: CGSize) -> (
+  sx: CGFloat, sy: CGFloat, tx: CGFloat, ty: CGFloat
+) {
+  let viewWidth = max(1, size.width)
+  let viewHeight = max(1, size.height)
+  let aspectRatio = viewWidth / viewHeight
+  let adjustedX = stretch.width / aspectRatio
+  let length = hypot(adjustedX, stretch.height)
+  guard length > 0.001 else { return (1, 1, 0, 0) }
+  let normalX = adjustedX / length
+  let normalY = stretch.height / length
+  let k = -1 / ((length / viewHeight) / (5 * aspectRatio) + 1) + 1
+  let additionalMaxScale = (viewHeight + 16 / aspectRatio) / viewHeight - 1
+  let t = additionalMaxScale * k * aspectRatio
+  let tx = normalX * 24 * k
+  let ty = normalY * 24 * k
+  if abs(normalX) > abs(normalY) {
+    let diff = abs(normalX) - abs(normalY)
+    return (1 + t * diff, 1 / (1 + t * diff), tx, ty)
+  } else {
+    let diff = abs(normalY) - abs(normalX)
+    return (1 / (1 + t * diff), 1 + t * diff, tx, ty)
+  }
+}
+
+private struct WindowToolButton: View {
+  @EnvironmentObject var store: Store
+  @EnvironmentObject var notifications: Notifications
+  @Environment(\.colorScheme) private var scheme
+  let tool: WindowTool
+  var acceptClick = true
+  var leading: CGFloat = 0
+  var trailing: CGFloat = 0
+  var circular = false
+  private var disabled: Bool { tool == .deleteSkills && store.skillSelection.isEmpty }
+  var body: some View {
+    Image(systemName: tool.symbol)
+      .font(.system(size: 15, weight: .medium))
+      .foregroundStyle(AppChrome.controlInk(scheme: scheme))
+      .frame(width: WorkspaceHeaderLayout.controlSize, height: WorkspaceHeaderLayout.controlSize)
+      .padding(.leading, leading)
+      .padding(.trailing, trailing)
+      .background(Color.primary.opacity(0.001))
+      .contentShape(circular ? AnyShape(Circle()) : AnyShape(Rectangle()))
+      .onTapGesture {
+        if acceptClick, !disabled { run() }
+      }
+      .overlay(alignment: .topTrailing) {
+        if tool == .settings, notifications.needsAttention {
+          Image(systemName: "exclamationmark.circle.fill").font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(AppStyle.amber).padding(3).allowsHitTesting(false)
+        }
+      }
+      .help(LocalizedStringKey(tool.help))
+      .accessibilityAddTraits(.isButton)
+      .accessibilityLabel(LocalizedStringKey(tool.help))
+      .accessibilityAction { if acceptClick, !disabled { run() } }
+      .opacity(disabled ? 0.4 : 1)
+      .allowsHitTesting(!disabled)
+  }
+  private func run() {
+    switch tool {
+    case .newQuest: store.newQuest()
+    case .newSkill: store.sheet = .skill
+    case .deleteSkills: store.confirmSkillDelete = true
+    case .cancelEdit: store.endSkillEditing()
+    case .selectSkills: store.skillEditing = true
+    case .settings: store.openSettings()
+    case .skillTree: store.navigate(.skillTree)
+    case .milestones: store.sheet = .milestones
+    }
+  }
+}
+
+private struct WorkspaceSearch: View {
+  let title: LocalizedStringKey
+  @Binding var text: String
+  @Binding var expanded: Bool
+  let submit: () -> Void
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    Group {
+      if #available(macOS 26, *) {
+        LiquidGlassPlate(circular: false, leadingPad: 0, verticalPad: 0, allowsDrag: !expanded) { dragged in
+          control(acceptClick: !dragged)
+        }
+      } else {
+        control(acceptClick: true)
+          .background(.regularMaterial, in: Capsule())
+          .overlay { Capsule().strokeBorder(Color.primary.opacity(0.09)).allowsHitTesting(false) }
+      }
+    }
+    .focusedSceneValue(\.workspaceSearch, open)
+  }
+
+  private func control(acceptClick: Bool) -> some View {
+    let size = WorkspaceHeaderLayout.controlSize
+    let actionTitle: LocalizedStringKey = expanded ? "Close search" : "Search"
+    return HStack(spacing: 0) {
+      if expanded {
+        field.transition(.opacity)
+      }
+      Button {
+        if acceptClick { toggle() }
+      } label: {
+        Image(systemName: expanded ? "xmark" : "magnifyingglass")
+          .font(.system(size: 15, weight: .medium))
+          .frame(width: size, height: size)
+          .contentShape(Circle())
+      }
+      .buttonStyle(.plain)
+      .help(actionTitle)
+      .accessibilityLabel(actionTitle)
+    }
+    .frame(width: expanded ? 260 : size, height: size, alignment: .trailing)
+    .clipShape(Capsule())
+  }
+
+  private var field: some View {
+    HStack(spacing: 8) {
+      TextField(title, text: $text)
+        .textFieldStyle(.plain)
+        .focused($focused)
+        .onSubmit(submit)
+      if !text.isEmpty {
+        Button {
+          text = ""
+          focused = true
+        } label: {
+          Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Clear search")
+        .help("Clear search")
+      }
+    }
+    .font(.system(size: 13))
+    .padding(.leading, 14)
+    .onAppear {
+      // Install the new field before asking AppKit to move focus away from the page.
+      DispatchQueue.main.async { focused = true }
+    }
+    .onExitCommand(perform: close)
+  }
+
+  private func toggle() {
+    if expanded {
+      close()
+    } else {
+      open()
+    }
+  }
+
+  private func open() {
+    if expanded {
+      focused = true
+    } else {
+      setExpanded(true)
+    }
+  }
+
+  private func close() {
+    focused = false
+    text = ""
+    setExpanded(false)
+  }
+
+  private func setExpanded(_ value: Bool) {
+    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) {
+      expanded = value
+    }
+  }
+}
+
+struct WorkspaceTabs: View {
+  let options: [(title: String, value: Int)]
+  @Binding var selection: Int
+  let label: String
+  var attentionValue: Int? = nil
+  @FocusState private var focused: Int?
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  @ViewBuilder
+  var body: some View {
+    if #available(macOS 26, *) {
+      let ink = AppChrome.controlInk(scheme: scheme)
+      GeometryReader { geometry in
+        LiquidGlassPlate(circular: false, leadingPad: 0, verticalPad: 0) { dragged in
+          let width = max(0, geometry.size.width - 8) / CGFloat(max(1, options.count))
+          let index = options.firstIndex { $0.value == selection } ?? 0
+          ZStack(alignment: .leading) {
+            Capsule().fill(Color.primary.opacity(0.06))
+              .frame(width: width, height: WorkspaceHeaderLayout.controlSize - 8)
+              .glassEffect(.regular, in: Capsule())
+              .offset(x: CGFloat(index) * width)
+              .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.78),
+                value: selection)
+              .allowsHitTesting(false)
+
+            HStack(spacing: 0) {
+              ForEach(options, id: \.value) { option in
+                let selected = selection == option.value
+                Button {
+                  if !dragged { selection = option.value }
+                } label: {
+                  Text(LocalizedStringKey(option.title))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ink.opacity(selected ? 1 : 0.68))
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                    .overlay(alignment: .topTrailing) {
+                      if option.value == attentionValue {
+                        Circle().fill(AppStyle.amber).frame(width: 4, height: 4)
+                          .offset(x: 4, y: -2).accessibilityHidden(true)
+                      }
+                    }
+                    .frame(width: width, height: WorkspaceHeaderLayout.controlSize - 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focused($focused, equals: option.value)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityHint(option.value == attentionValue ? Text("Needs attention") : Text(""))
+              }
+            }
+            .zIndex(1)
+          }
+          .padding(4)
+          .frame(width: geometry.size.width, height: WorkspaceHeaderLayout.controlSize)
+        }
+      }
+      .accessibilityElement(children: .contain)
+      .accessibilityLabel(Text(LocalizedStringKey(label)))
+      .onMoveCommand { direction in
+        guard let index = options.firstIndex(where: { $0.value == selection }) else { return }
+        let next: Int
+        switch direction {
+        case .left: next = index - 1
+        case .right: next = index + 1
+        default: return
+        }
+        guard options.indices.contains(next) else { return }
+        selection = options[next].value
+        focused = selection
+      }
+    } else {
+      CanvasTabs(options: options.map { (LocalizedStringKey($0.title), $0.value) },
+                 selection: $selection, label: LocalizedStringKey(label), attentionValue: attentionValue)
+    }
+  }
+}
+
+struct RootView: View {
+  @EnvironmentObject var notifications: Notifications
+  @Environment(\.openWindow) private var openWindow
+  @Environment(\.locale) private var locale
+  @Environment(\.colorScheme) private var scheme
+  @EnvironmentObject var store: Store
+  @State private var searchVisible = false
+  @State private var orbLightningTarget = OrbLightningTarget()
+  @State private var orbScrollTarget = OrbScrollTarget()
+  @AppStorage("ai.floatingOrb.v1") private var floatingOrb = true
+  @State private var orbPanelVisible = false
+  @State private var orbPanelLaunch: OrbPanelLaunch?
+  @AppStorage("orb.tipIndex.v1") private var orbTipIndex = 0
+  @State private var search = ""
+  @State private var sheetViewportHeight: CGFloat = 760
+  @State private var searchSubmission = UUID()
+  @SceneStorage("journalFilter") private var journalTab = 0
+  @SceneStorage("skillStatusFilter") private var skillFilter = 0
+  @SceneStorage("questStatusFilter") private var questFilter = 0
+  @SceneStorage("analyticsRange") private var analyticsRange = 1
+  var body: some View {
+    let _ = locale
+    Group {
+      if let state = store.state, let summary = store.summary {
+        if !state.settings.onboarded {
+          OnboardingView()
+        } else {
+          workspace(state: state, summary: summary)
+        }
+      } else {
+        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+    .environment(\.orbLightningTarget, orbLightningTarget)
+    .environment(\.orbScrollTarget, orbScrollTarget)
+    .accessibilityHidden(orbPanelVisible)
+    .onAppear {
+      let action = openWindow
+      notifications.openMainWindow = {
+        action(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+      }
+      notifications.start(store: store)
+    }
+    .overlay(alignment: .top) {
+      PresenceWarningBanner(presence: store.presence).padding(.top, 56)
+    }
+    .frame(minWidth: 860, minHeight: 620)
+    .overlay {
+      OrbLightningOverlay(target: orbLightningTarget)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+    .overlay {
+      // Each opening owns a fresh surface, including its native text editor.
+      // Never interpolate a dismissed chat into a new tip (or vice versa).
+      if let launch = orbPanelLaunch {
+        OrbSnapPanel(visible: orbPanelVisible, launch: launch,
+                     tipIndex: $orbTipIndex, onSettings: openAISettings,
+                     onDismiss: dismissOrbPanel)
+          .id(launch.id)
+          .transition(.identity)
+          .ignoresSafeArea()
+          .allowsHitTesting(orbPanelVisible)
+          .accessibilityHidden(!orbPanelVisible)
+          .zIndex(10)
+      }
+    }
+    .onChange(of: store.page) { _ in dismissOrbPanel() }
+    .onChange(of: store.sheet != nil) { shown in if shown { dismissOrbPanel() } }
+    .background(AppChrome.canvas(scheme: scheme).ignoresSafeArea())
+    .modifier(WorkspaceWindowChrome())
+    .onAppear { paintWindow() }
+    .onChange(of: scheme) { _ in paintWindow() }
+    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { sheetViewportHeight = $0 }
+    .sheet(item: $store.sheet) {
+      SheetView(sheet: $0, viewportHeight: sheetViewportHeight)
+        .environmentObject(store).environment(\.locale, locale)
+    }
+    .alert(
+      L("Unable to complete the action"),
+      isPresented: Binding(
+        get: { store.error != nil && store.sheet == nil }, set: { if !$0 { store.error = nil } })
+    ) {
+      Button(L("OK")) { store.error = nil }
+    } message: {
+      Text(englishText(store.error ?? ""))
+    }
+    .confirmationDialog(
+      L("Replace this profile?"),
+      isPresented: Binding(get: { store.preview != nil }, set: { if !$0 { store.cancelImport() } }),
+      titleVisibility: .visible
+    ) {
+      Button(L("Replace"), role: .destructive) {
+        store.send("confirm_import")
+        store.preview = nil
+      }
+    } message: {
+      if let p = store.preview {
+        Text(
+          L(
+            "%@ — skills: %d, quests: %d, sessions: %d. Your current data will be backed up first.",
+            p.name, p.skills, p.quests, p.sessions)
+        )
+      }
+    }
+  }
+
+  private func workspace(state: GameState, summary: Summary) -> some View {
+    let page = store.page ?? .dashboard
+    let searchTitle = searchTitle(for: page)
+    let controls = controls(for: page)
+    return HStack(spacing: 0) {
+      SidebarIsland(profile: state.settings)
+      VStack(spacing: 0) {
+        if page == .skillTree {
+          WorkspaceHeader {
+            controls
+            Spacer(minLength: 0)
+            if let searchTitle {
+              WorkspaceSearch(
+                title: searchTitle, text: $search, expanded: $searchVisible,
+                submit: { searchSubmission = UUID() }
+              )
+            }
+            WindowToolbar()
+          }
+          .zIndex(1)
+        }
+        detailPage(page, state: state, summary: summary)
+          .padding(.top, page == .skills || page == .quests ? WorkspaceHeaderLayout.topInset : 0)
+          .padding(.leading, page == .settings ? 0 : WorkspaceHeaderLayout.sideInset)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .background {
+      if let goBack = controls.goBack {
+        WorkspaceBackSwipe(onBack: goBack).allowsHitTesting(false)
+      }
+    }
+    .ignoresSafeArea(.container, edges: .top)
+    .overlayPreferenceValue(DashboardOrbAnchors.self) { anchors in
+      if page == .dashboard || (page != .settings && floatingOrb) {
+        WorkspaceOrbHost(anchors: anchors, dashboard: page == .dashboard,
+                         floatingEnabled: floatingOrb, state: state,
+                         blocked: orbPanelVisible || store.sheet != nil,
+                         onSnap: showOrbPanel, onTap: showAIPanel)
+      }
+    }
+    .onChange(of: store.page) { page in
+      closeSearch()
+      if page != .skills { store.endSkillEditing() }
+      if page != .skillTree && page != .settings { store.questTreeSkill = nil }
+    }
+    .onChange(of: store.questTreeSkill) { _ in closeSearch() }
+    .onDisappear {
+      closeSearch()
+    }
+  }
+
+  private func searchTitle(for page: Page) -> LocalizedStringKey? {
+    switch page {
+    case .quests: "Search quests"
+    case .journal: "Search journal"
+    case .skillTree: store.questTreeSkill == nil ? "Find a skill" : "Find a quest"
+    default: nil
+    }
+  }
+
+  private func showOrbPanel(at point: CGPoint) {
+    guard !orbPanelVisible, (store.page ?? .dashboard) == .dashboard,
+          store.sheet == nil else { return }
+    orbTipIndex = OrbTips.normalized(orbTipIndex)
+    orbPanelLaunch = OrbPanelLaunch(windowPoint: point, isAI: false)
+    orbPanelVisible = true
+  }
+
+  private func showAIPanel(at point: CGPoint) {
+    guard !orbPanelVisible, store.sheet == nil,
+          store.page != .settings,
+          (store.page ?? .dashboard) == .dashboard || floatingOrb else { return }
+    orbPanelLaunch = OrbPanelLaunch(windowPoint: point, isAI: true)
+    orbPanelVisible = true
+  }
+
+  private func openAISettings() {
+    dismissOrbPanel()
+    store.openSettings()
+    store.settingsTab = .general
+  }
+
+  private func dismissOrbPanel() {
+    guard orbPanelVisible else { return }
+    orbPanelVisible = false
+    // Retain the phase during the fade-out. The next opening replaces it.
+  }
+
+  private func closeSearch() {
+    searchVisible = false
+    search = ""
+  }
+
+  private func controls(for page: Page) -> WorkspaceControls {
+    WorkspaceControls(
+      goBack: page == .settings || page == .skillTree ? { goBack() } : nil)
+  }
+
+  private func paintWindow() {
+    for window in NSApp.windows where window.title == "ASCEND" {
+      window.backgroundColor = AppChrome.windowBackground(scheme: scheme)
+    }
+  }
+  private func goBack() {
+    if store.page == .skillTree {
+      if store.questTreeSkill != nil { store.questTreeSkill = nil } else { store.navigate(.skills) }
+    } else {
+      store.closeSettings()
+    }
+  }
+
+  @ViewBuilder private func detailPage(_ page: Page, state: GameState, summary: Summary)
+    -> some View
+  {
+    switch page {
+    case .dashboard:
+      DashboardView(state: state, summary: summary)
+    case .character: CharacterView(state: state, summary: summary)
+    case .skills: SkillsView(state: state, summary: summary, filter: $skillFilter, toolbar: AnyView(WindowToolbar()))
+    case .skillTree:
+      SkillTreeView(state: state, summary: summary, search: $search, searchSubmission: searchSubmission)
+    case .quests:
+      QuestsView(state: state, summary: summary, search: $search, filter: $questFilter,
+                 toolbar: AnyView(HStack(spacing: 8) {
+                   WorkspaceSearch(title: "Search quests", text: $search, expanded: $searchVisible,
+                                   submit: { searchSubmission = UUID() })
+                   WindowToolbar()
+                 }))
+    case .balance: BalanceView(state: state, summary: summary)
+    case .analytics: AnalyticsView(state: state, summary: summary, range: $analyticsRange)
+    case .journal: JournalView(state: state, search: $search, tab: $journalTab, toolbar: AnyView(HStack(spacing: 8) {
+      WorkspaceSearch(title: "Search journal", text: $search, expanded: $searchVisible,
+                      submit: { searchSubmission = UUID() })
+      WindowToolbar()
+    }))
+    case .settings:
+      SettingsView(workspaceControls: controls(for: page))
+    }
+  }
+}
+
+// A shared liquid outline, also used to hit-test each half of the card.
+struct OrbLiquidShape: Shape {
+  let age: Double
+  let press: Double
+  let animated: Bool
+  var half: Bool? = nil
+
+  func path(in rect: CGRect) -> Path {
+    let margin = OrbPanelGeometry.margin
+    var full = rect
+    if let half {
+      full = CGRect(x: rect.minX - (half ? rect.width : 0), y: rect.minY,
+                    width: rect.width * 2, height: rect.height)
+    }
+    let panel = full.insetBy(dx: margin, dy: margin)
+    let glass = OrbGlassFrame(panel: panel, age: age, press: press, animated: animated)
+    guard let half else { return Path(glass.path()) }
+    // Clip the same contour at its centre so the button hit regions never
+    // steal a dismissal click in the transparent space around the glass.
+    let points = glass.outline()
+    let edge = full.midX
+    func inside(_ p: CGPoint) -> Bool { half ? p.x >= edge : p.x <= edge }
+    var clipped: [CGPoint] = []
+    for i in points.indices {
+      let a = points[i], b = points[(i + 1) % points.count]
+      if inside(a) { clipped.append(a) }
+      if inside(a) != inside(b) {
+        let t = (edge - a.x) / (b.x - a.x)
+        clipped.append(CGPoint(x: edge, y: a.y + (b.y - a.y) * t))
+      }
+    }
+    var result = Path()
+    result.addLines(clipped)
+    result.closeSubpath()
+    return result
+  }
+}
+
+// Window-wide, in-place modal with a deforming glass surface and matching sparks.
+struct OrbSnapPanel: View {
+  @Environment(\.colorScheme) private var scheme
+  @Environment(\.locale) private var locale
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @AppStorage("motionEffects") private var motion = MotionPreference.system
+  let visible: Bool
+  let launch: OrbPanelLaunch
+  @Binding var tipIndex: Int
+  private var isAI: Bool { launch.isAI }
+  @State private var presented = false
+  var onSettings: () -> Void = {}
+  @State private var previousPulse = 0
+  @State private var nextPulse = 0
+  @State private var cardPressed = false
+  @State private var glassPress = OrbGlassPress()
+  @State private var tipForward = true
+  let onDismiss: () -> Void
+
+  private var animated: Bool { motion.allowsAnimation(systemReduced: reduceMotion) }
+  private var panelAnimation: Animation? {
+    animated ? (presented ? (isAI ? .spring(response: 0.46, dampingFraction: 0.82) : .easeOut(duration: 0.22)) : .easeIn(duration: 0.20)) : nil
+  }
+
+  private var language: AppLanguage {
+    locale.identifier.lowercased().hasPrefix("ru") ? .russian : .english
+  }
+
+  private func changeTip(forward: Bool) {
+    guard visible else { return }
+    tipForward = forward
+    tipIndex = OrbTips.step(from: tipIndex, forward: forward)
+    if forward { nextPulse += 1 } else { previousPulse += 1 }
+  }
+
+  private var tipNavigation: some View {
+    HStack(spacing: 2) {
+      OrbTipArrow(forward: false, pulse: previousPulse, animated: visible && animated,
+        pressed: $cardPressed, title: language == .russian ? "Предыдущая подсказка" : "Previous tip") {
+        changeTip(forward: false)
+      }
+      HStack(spacing: 3) {
+        OrbTipNumber(number: OrbTips.normalized(tipIndex) + 1,
+                     forward: tipForward, animated: visible && animated)
+        Text(verbatim: "\(language == .russian ? "из" : "of") \(OrbTips.all.count)")
+      }
+      .font(.system(size: 12)).monospacedDigit()
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel(Text(verbatim: L("%d of %d", OrbTips.normalized(tipIndex) + 1, OrbTips.all.count)))
+      .allowsHitTesting(false)
+      OrbTipArrow(forward: true, pulse: nextPulse, animated: visible && animated,
+        pressed: $cardPressed, title: language == .russian ? "Следующая подсказка" : "Next tip") {
+        changeTip(forward: true)
+      }
+    }
+    .foregroundStyle(.secondary)
+    .padding(.trailing, 15)
+    .padding(.top, 14)
+  }
+
+  // Real buttons track mouse-down, release and cancellation. The arrow
+  // controls sit above these hit regions and share the card's press state.
+  private func tipHitRegions(age: Double, press: Double) -> some View {
+    HStack(spacing: 0) {
+      ForEach([false, true], id: \.self) { forward in
+        Button { changeTip(forward: forward) } label: {
+          Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(OrbLiquidShape(age: age, press: press, animated: animated, half: forward))
+        }
+        .buttonStyle(OrbTipPressStyle(pressed: $cardPressed))
+        .accessibilityHidden(true)
+      }
+    }
+  }
+
+  private var tipContent: some View {
+    let tip = OrbTips.all[OrbTips.normalized(tipIndex)]
+    return VStack(alignment: .leading, spacing: 9) {
+      HStack(spacing: 5) {
+        Image(systemName: "sparkles").font(.system(size: 12, weight: .medium))
+        Text(language == .russian ? "ПОДСКАЗКА" : "TIP")
+          .font(.system(size: 11, weight: .medium))
+        Spacer()
+      }
+      .foregroundStyle(.secondary)
+      Text(verbatim: tip.title(in: language))
+        .font(.system(size: 18, weight: .medium))
+        .lineLimit(1).minimumScaleFactor(0.75)
+      Text(verbatim: tip.body(in: language))
+        .font(.system(size: 14))
+        .foregroundStyle(.secondary)
+        .lineLimit(4).minimumScaleFactor(0.85)
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 22)
+    .padding(.vertical, 19)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .allowsHitTesting(false)
+  }
+
+  private func liquidCard(panel: CGRect, age: Double, press: Double) -> some View {
+    let margin = OrbPanelGeometry.margin
+    let shape = OrbLiquidShape(age: age, press: press, animated: animated)
+    let phase = animated ? age : 0
+    // Siri-inspired traveling edge light, without the multicolor treatment.
+    // The fill is the same neutral surface used by the Today dashboard.
+    let edge = scheme == .dark ? Color.white : Color(white: 0.40)
+    let sheen = AngularGradient(
+      gradient: Gradient(stops: [
+        .init(color: edge.opacity(0.04), location: 0),
+        .init(color: edge.opacity(0.08), location: 0.18),
+        .init(color: edge.opacity(scheme == .dark ? 0.48 : 0.28), location: 0.35),
+        .init(color: edge.opacity(0.08), location: 0.51),
+        .init(color: edge.opacity(0.04), location: 0.68),
+        .init(color: edge.opacity(scheme == .dark ? 0.26 : 0.16), location: 0.82),
+        .init(color: edge.opacity(0.04), location: 1)
+      ]), center: .center, angle: .degrees((phase * 32).truncatingRemainder(dividingBy: 360)))
+    return shape.fill(.ultraThinMaterial)
+      .overlay {
+        shape.fill(AppChrome.sessionSurface(scheme: scheme).opacity(0.94))
+      }
+      .overlay {
+        shape.stroke(Color.primary.opacity(0.085), lineWidth: 0.8)
+      }
+      .overlay {
+        shape.stroke(sheen, lineWidth: 3).blur(radius: 2.5)
+      }
+      .overlay {
+        shape.stroke(sheen, lineWidth: 1.1)
+      }
+      .shadow(color: .black.opacity(scheme == .dark ? 0.30 : 0.12), radius: 16, x: 0, y: 6)
+      .overlay {
+        Group {
+          if !isAI { tipContent }
+        }
+        .frame(width: panel.width, height: panel.height)
+        .scaleEffect(CGFloat(1 - 0.012 * press))
+      }
+      .frame(width: panel.width + 2 * margin, height: panel.height + 2 * margin)
+      .overlay { if !isAI { tipHitRegions(age: age, press: press) } }
+      .overlay(alignment: .topTrailing) { if !isAI { tipNavigation.padding(margin) } }
+      .contentShape(shape)
+      .accessibilityElement(children: isAI ? .contain : .combine)
+      .accessibilityAction(named: Text(language == .russian ? "Предыдущая подсказка" : "Previous tip")) {
+        changeTip(forward: false)
+      }
+      .accessibilityAction(named: Text(language == .russian ? "Следующая подсказка" : "Next tip")) {
+        changeTip(forward: true)
+      }
+      .accessibilityAction(named: Text("Close"), onDismiss)
+      .allowsHitTesting(visible)
+  }
+
+  var body: some View {
+    GeometryReader { geometry in
+      let panel = OrbPanelGeometry.rect(in: geometry.size, ai: isAI)
+      ZStack {
+        Color.black.opacity(scheme == .dark ? 0.16 : 0.08)
+          .opacity(presented ? 1 : 0)
+          .animation(animated ? .easeInOut(duration: 0.20) : nil, value: presented)
+          .contentShape(Rectangle())
+          .onTapGesture(perform: onDismiss)
+          .allowsHitTesting(visible)
+          .accessibilityHidden(true)
+        ZStack {
+          TimelineView(.animation(minimumInterval: 1.0 / ((isAI || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 30.0 : 60.0),
+                                  paused: !visible || !animated)) { _ in
+            let now = ProcessInfo.processInfo.systemUptime
+            let age = max(0, now - launch.started)
+            let press = animated ? glassPress.value(at: now) : 0
+            liquidCard(panel: panel, age: age, press: press)
+          }
+          .allowsHitTesting(!isAI && visible)
+          if isAI {
+            // A sibling, not a child of the frame-by-frame animated glass.
+            AIPromptPanel(visible: visible, onSettings: onSettings)
+              .frame(width: panel.width, height: panel.height)
+              .allowsHitTesting(visible)
+          }
+        }
+        .frame(width: panel.width + 2 * OrbPanelGeometry.margin,
+               height: panel.height + 2 * OrbPanelGeometry.margin)
+          .opacity(presented ? 1 : 0)
+          .scaleEffect(isAI && animated && !presented ? 0.94 : 1)
+          .offset(y: isAI && animated && !presented ? 14 : 0)
+          .position(x: panel.midX, y: panel.midY)
+          .animation(panelAnimation, value: presented)
+          .allowsHitTesting(visible)
+        // Keep the liquid glass motion for AI, but render perimeter sparks only for tips.
+        if !isAI {
+          OrbPanelParticleView(launch: visible && animated ? launch : nil, press: glassPress, ai: false)
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .onExitCommand { if visible { onDismiss() } }
+    .onChange(of: cardPressed) { pressed in
+      glassPress.set(pressed, at: ProcessInfo.processInfo.systemUptime)
+    }
+    .onAppear { presented = visible }
+    .onChange(of: visible) { shown in
+      presented = shown
+      if shown {
+        glassPress = OrbGlassPress()
+      } else {
+        cardPressed = false
+        previousPulse = 0
+        nextPulse = 0
+      }
+    }
+  }
+}
+
+// Forward and backward navigation roll the changing number in opposite
+// directions, even across 100 -> 1. Use the current number width so the
+// previous arrow stays close to the visible counter at every digit count.
+private struct OrbTipNumber: View {
+  let number: Int
+  let forward: Bool
+  let animated: Bool
+
+  var body: some View {
+    Text(verbatim: String(number))
+      .hidden()
+      .overlay(alignment: .trailing) {
+        if #available(macOS 14, *) {
+          Text(verbatim: String(number))
+            .contentTransition(animated ? .numericText(countsDown: !forward) : .identity)
+            .animation(animated ? .easeInOut(duration: 0.24) : nil, value: number)
+        } else {
+          ZStack(alignment: .trailing) {
+            Text(verbatim: String(number))
+              .id(number)
+              .transition(animated ? .asymmetric(
+                insertion: .offset(y: forward ? 12 : -12).combined(with: .opacity),
+                removal: .offset(y: forward ? -12 : 12).combined(with: .opacity)
+              ) : .identity)
+          }
+          .animation(animated ? .easeInOut(duration: 0.24) : nil, value: number)
+        }
+      }
+      .clipped()
+      .accessibilityHidden(true)
+  }
+}
+
+private struct OrbTipPressStyle: ButtonStyle {
+  @Binding var pressed: Bool
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .onChange(of: configuration.isPressed) { isPressed in
+        pressed = isPressed
+      }
+  }
+}
+
+// Each arrow owns its animation so only the selected direction moves.
+private struct OrbTipArrow: View {
+  let forward: Bool
+  let pulse: Int
+  let animated: Bool
+  @Binding var pressed: Bool
+  let title: String
+  let action: () -> Void
+  @State private var displacement: CGFloat = 0
+
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: forward ? "chevron.right" : "chevron.left")
+        .font(.system(size: 10, weight: .semibold))
+        .offset(x: displacement)
+        .frame(width: 24, height: 24)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(OrbTipPressStyle(pressed: $pressed))
+    .accessibilityLabel(Text(verbatim: title))
+    .task(id: animated ? pulse : 0) { @MainActor in
+      // A new tap cancels the previous pulse. Reset without animation so
+      // repeated taps always start from the resting position.
+      var transaction = Transaction()
+      transaction.disablesAnimations = true
+      withTransaction(transaction) { displacement = 0 }
+      guard animated, pulse > 0 else { return }
+      await Task.yield()
+      guard !Task.isCancelled else { return }
+      withAnimation(.easeOut(duration: 0.10)) {
+        displacement = forward ? 4 : -4
+      }
+      do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+      guard !Task.isCancelled else { return }
+      withAnimation(.easeInOut(duration: 0.17)) { displacement = 0 }
+    }
+  }
+}
+
+struct WorkspaceControls: View {
+  let goBack: (() -> Void)?
+
+  var body: some View {
+    if let goBack {
+      if #available(macOS 26, *) {
+        GlassIconButton(symbol: "chevron.left", title: "Back", action: goBack)
+      } else {
+        Button(action: goBack) { Image(systemName: "chevron.left").frame(width: 30, height: 30) }
+          .buttonStyle(.borderless)
+          .help("Back")
+          .accessibilityLabel("Back")
+      }
+    }
+  }
+}
+
+private struct WorkspaceBackSwipe: NSViewRepresentable {
+  var onBack: () -> Void
+
+  func makeCoordinator() -> Coordinator {
+    Coordinator(onBack: onBack)
+  }
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView()
+    context.coordinator.view = view
+    context.coordinator.start()
+    return view
+  }
+  func updateNSView(_ nsView: NSView, context: Context) {
+    context.coordinator.onBack = onBack
+  }
+  static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+    coordinator.stop()
+  }
+
+  @MainActor final class Coordinator {
+    var onBack: () -> Void
+    var monitor: Any?
+    weak var view: NSView?
+    private var tracking = BackSwipeTracking()
+    init(onBack: @escaping () -> Void) {
+      self.onBack = onBack
+    }
+    func start() {
+      guard monitor == nil else { return }
+      monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+        let handled = self?.handles(event) == true
+        return handled ? nil : event
+      }
+    }
+    func stop() {
+      if let monitor { NSEvent.removeMonitor(monitor) }
+      monitor = nil
+    }
+    isolated deinit { stop() }
+    @MainActor func handles(_ event: NSEvent) -> Bool {
+      guard let window = view?.window, event.window === window, window.attachedSheet == nil,
+        event.hasPreciseScrollingDeltas, !GraphInputTarget.contains(event)
+      else { return false }
+      switch tracking.update(
+        phase: event.phase, momentum: !event.momentumPhase.isEmpty,
+        dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
+        canPanBack: { self.canPanTowardStart(event, in: window) }
+      ) {
+      case .forward: return false
+      case .consume: return true
+      case .goBack:
+        onBack()
+        return true
+      }
+    }
+
+    @MainActor private func canPanTowardStart(_ event: NSEvent, in window: NSWindow) -> Bool {
+      guard let content = window.contentView, let container = content.superview else { return false }
+      let location = container.convert(event.locationInWindow, from: nil)
+      var target = content.hitTest(location)
+      while let hit = target {
+        if let scroll = hit as? NSScrollView, let document = scroll.documentView,
+          scroll.documentVisibleRect.minX > document.bounds.minX + 1
+        {
+          return true
+        }
+        target = hit.superview
+      }
+      return false
+    }
+  }
+}
+
+private struct BackSwipeTracking {
+  enum Result { case forward, consume, goBack }
+  private enum State { case waiting, forwarding, tracking(CGFloat), finished }
+  private var state = State.waiting
+
+  mutating func update(
+    phase: NSEvent.Phase, momentum: Bool, dx: CGFloat, dy: CGFloat, canPanBack: () -> Bool
+  ) -> Result {
+    if momentum {
+      if case .finished = state { return .consume }
+      return .forward
+    }
+    if phase == .began {
+      state = .waiting
+      return .forward
+    }
+    switch (state, phase) {
+    case (.waiting, .changed):
+      guard abs(dx) >= 0.8 || abs(dy) >= 0.8 else { return .forward }
+      guard dx > 1, dx > abs(dy) * 1.2, !canPanBack() else {
+        state = .forwarding
+        return .forward
+      }
+      state = .tracking(dx)
+      return .consume
+    case (.tracking(let travel), .changed):
+      state = .tracking(max(0, travel + dx))
+      return .consume
+    case (.tracking(let travel), .ended):
+      state = .finished
+      return travel > 90 ? .goBack : .consume
+    case (.tracking, .cancelled):
+      state = .finished
+      return .consume
+    default:
+      return .forward
+    }
+  }
+}
+
+struct OnboardingView: View {
+  @Environment(\.locale) private var locale
+  @Environment(\.colorScheme) private var scheme
+  @EnvironmentObject var store: Store
+  @State private var routineRows = RoutineDraft.blank
+  @State private var step = 1
+  @State private var name = ""
+  @State private var avatar: String?
+  @State private var imageError: String?
+  private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+  var body: some View {
+    let _ = locale
+    ZStack {
+      AppChrome.canvas(scheme: scheme)
+      Group {
+        if step == 1 {
+          profileStep
+        } else if step == 2 {
+          setupStep
+        } else {
+          routineStep
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(AppChrome.canvas(scheme: scheme).ignoresSafeArea())
+    .alert(
+      "Unable to open photo",
+      isPresented: Binding(
+        get: { imageError != nil }, set: { if !$0 { imageError = nil } })
+    ) {
+      Button("OK") { imageError = nil }
+    } message: {
+      Text(imageError ?? "")
+    }
+  }
+  private var profileStep: some View {
+    OnboardingPanel(width: 440) {
+      VStack(spacing: 22) {
+        Text("Create your profile").font(.system(size: 20, weight: .semibold))
+        VStack(spacing: 8) {
+          Button(action: pickPhoto) {
+            ZStack(alignment: .bottomTrailing) {
+              ProfileAvatar(encodedImage: avatar, size: 88)
+              Image(systemName: "camera.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.black)
+                .frame(width: 26, height: 26)
+                .background(.white, in: Circle())
+                .overlay(Circle().strokeBorder(.black.opacity(0.16)))
+                .offset(x: 4, y: 4)
+            }
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Profile photo")
+          HintButton(text: "Photo is optional")
+          if avatar != nil {
+            Button("Remove photo") { avatar = nil }
+              .buttonStyle(.borderless)
+              .font(.system(size: 12))
+              .foregroundStyle(.secondary)
+          }
+        }
+        TextField("Your name", text: $name)
+          .textFieldStyle(.roundedBorder)
+          .controlSize(.large)
+          .accessibilityLabel("Name")
+          .onSubmit { if !trimmedName.isEmpty { step = 2 } }
+        HStack {
+          Spacer()
+          Button("Continue") { step = 2 }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(trimmedName.isEmpty)
+            .keyboardShortcut(.defaultAction)
+        }
+      }
+    }
+  }
+  private var setupStep: some View {
+    OnboardingPanel(width: 580) {
+      VStack(spacing: 26) {
+        HStack(spacing: 6) {
+          Text("Appearance").font(.system(size: 18, weight: .semibold))
+          HintButton(text: "You can change the theme later in Settings → General.")
+        }
+        ThemeChooser()
+        HStack {
+          Button("Back") { step = 1 }
+            .buttonStyle(.borderless)
+          Spacer()
+          Button("Continue") { step = 3 }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(trimmedName.isEmpty || store.busy)
+            .keyboardShortcut(.defaultAction)
+        }
+      }
+    }
+  }
+  private var routineStep: some View {
+    OnboardingPanel(width: 580) {
+      VStack(alignment: .leading, spacing: 18) {
+        HStack(spacing: 6) {
+          Text("Create your daily routine").font(.system(size: 21, weight: .semibold))
+          HintButton(
+            text: "Choose a few real actions. A routine adds up to 40 discipline points from finished days, and one item counts less than a full list."
+          )
+        }
+        WorkspaceScrollView {
+          RoutineDraftList(rows: $routineRows).padding(2)
+        }.frame(height: min(260, CGFloat(routineRows.count) * 44 + 36))
+        if !RoutineDraft.titles(routineRows).isEmpty && !RoutineDraft.valid(routineRows) {
+          Text("Use unique names, up to 100 characters each.").font(.system(size: 11)).foregroundStyle(AppStyle.amber)
+        }
+        HStack {
+          Button("Back") { step = 2 }.buttonStyle(.borderless)
+          Spacer()
+          Button("Set up later") { finish(withRoutine: false) }.disabled(store.busy)
+          Button("Get started") { finish(withRoutine: true) }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            .disabled(!RoutineDraft.valid(routineRows) || store.busy).keyboardShortcut(.defaultAction)
+        }
+      }.disabled(store.busy)
+    }
+  }
+  private func pickPhoto() {
+    AvatarPicker.choose { result in
+      switch result {
+      case .success(let selected): if let selected { avatar = selected }
+      case .failure(let error): imageError = error.localizedDescription
+      }
+    }
+  }
+  private func finish(withRoutine: Bool) {
+    guard !trimmedName.isEmpty, !withRoutine || RoutineDraft.valid(routineRows) else { return }
+    let chosenAvatar = avatar
+    let chosenName = trimmedName
+    var values: [String: any Sendable] = ["name": chosenName, "minutes": 90, "starter": false]
+    if withRoutine { values["routine_items"] = RoutineDraft.titles(routineRows) }
+    store.send("onboard", values) {
+      guard let chosenAvatar else { return }
+      store.send(
+        "settings",
+        ["name": chosenName, "avatar": chosenAvatar, "minutes": 90, "growth": 10])
+    }
+  }
+}
+
+private struct OnboardingPanel<Content: View>: View {
+  @Environment(\.colorScheme) private var scheme
+  var width: CGFloat
+  @ViewBuilder var content: () -> Content
+  private var fill: Color {
+    return scheme == .dark ? Color(white: 0.18) : Color.white
+  }
+  var body: some View {
+    content()
+      .padding(28)
+      .frame(width: width)
+      .background {
+        RoundedRectangle(cornerRadius: 28, style: .continuous)
+          .fill(fill)
+      }
+  }
+}
+
+private struct PresenceWarningBanner: View {
+  @ObservedObject var presence: PresenceMonitor
+  var body: some View {
+    if presence.absenceWarning {
+      Label("The camera cannot see you", systemImage: "person.crop.rectangle.badge.exclamationmark")
+        .font(.system(size: 13, weight: .medium))
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(AppStyle.amber.opacity(0.6)) }
+        .help("No person detected for 3 seconds. Return to the camera to continue counting time.")
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+  }
+}

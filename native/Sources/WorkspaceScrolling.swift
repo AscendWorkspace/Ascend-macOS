@@ -1,0 +1,203 @@
+import AppKit
+import QuartzCore
+import SwiftUI
+
+/// A single style for every SwiftUI scroll viewport. The probe lives inside the
+/// document so enclosingScrollView resolves the exact scroll view (even nested
+/// code blocks). No per-scroll SwiftUI state or whole-window view traversal.
+struct WorkspaceScrollView<Content: View>: View {
+  let axes: Axis.Set
+  let showsIndicators: Bool
+  @ViewBuilder let content: () -> Content
+
+  init(_ axes: Axis.Set = .vertical, showsIndicators: Bool = true,
+       @ViewBuilder content: @escaping () -> Content) {
+    self.axes = axes; self.showsIndicators = showsIndicators; self.content = content
+  }
+
+  var body: some View {
+    let view = ScrollView(axes, showsIndicators: showsIndicators) {
+      content().background {
+        WorkspaceScrollProbe(horizontal: axes == .horizontal).allowsHitTesting(false)
+      }
+    }
+    if #available(macOS 26, *) {
+      view.scrollBounceBehavior(.basedOnSize).scrollEdgeEffectHidden(true, for: .all)
+    } else if #available(macOS 14, *) {
+      view.scrollBounceBehavior(.basedOnSize)
+    } else { view }
+  }
+}
+
+/// Keep native dragging, momentum, accessibility and overlay autohiding.
+/// Fade the clip's contents, not a painted overlay or the scrollbar itself.
+@MainActor final class WorkspaceScrollDecoration: NSObject {
+  private weak var scroll: NSScrollView?
+  private weak var document: NSView?
+  private let gradient = CAGradientLayer()
+  private let horizontal: Bool
+  private var pending = false
+  private var previousBounds: CGRect?
+  private var previousFade: ScrollEdgeFade?
+  private var previousFlipped: Bool?
+
+  init(horizontal: Bool = false) { self.horizontal = horizontal; super.init() }
+
+  func attach(to view: NSScrollView) {
+    guard scroll !== view || document !== view.documentView else { return }
+    detach()
+    scroll = view; document = view.documentView
+    view.scrollerStyle = .overlay
+    view.autohidesScrollers = true
+    view.verticalScroller?.controlSize = .mini
+    view.horizontalScroller?.controlSize = .mini
+    let clip = view.contentView
+    clip.wantsLayer = true
+    clip.postsBoundsChangedNotifications = true
+    clip.postsFrameChangedNotifications = true
+    let center = NotificationCenter.default
+    center.addObserver(self, selector: #selector(changed), name: NSView.boundsDidChangeNotification, object: clip)
+    center.addObserver(self, selector: #selector(changed), name: NSView.frameDidChangeNotification, object: clip)
+    if let document {
+      document.postsFrameChangedNotifications = true
+      center.addObserver(self, selector: #selector(changed), name: NSView.frameDidChangeNotification, object: document)
+    }
+    refresh()
+    scheduleRefresh()
+  }
+
+  @objc private func changed(_ note: Notification) {
+    refresh()
+    scheduleRefresh()
+  }
+
+  func scheduleRefresh() {
+    guard !pending else { return }
+    pending = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.pending = false
+      self.refresh()
+    }
+  }
+
+  func refresh() {
+    guard let scroll, let document = scroll.documentView, let layer = scroll.contentView.layer else { return }
+    // Never replace a mask owned by AppKit or another view.
+    guard layer.mask == nil || layer.mask === gradient else { return }
+    let visible = scroll.documentVisibleRect
+    let extent = document.bounds
+    let length = horizontal ? visible.width : visible.height
+    guard length > 0 else { return }
+    let before = horizontal ? visible.minX - extent.minX : visible.minY - extent.minY
+    let after = horizontal ? extent.maxX - visible.maxX : extent.maxY - visible.maxY
+    // Both distances are in document coordinates. Convert to the clip layer's
+    // orientation when the document and clip use different flipped coordinates.
+    let flipped = !horizontal && (document.isFlipped != scroll.contentView.isFlipped)
+    let fade = ScrollEdgeFade(length: length, hiddenBefore: flipped ? after : before,
+                              hiddenAfter: flipped ? before : after)
+    if previousBounds == layer.bounds && previousFade == fade && previousFlipped == flipped &&
+      (layer.mask === gradient || (fade.leading == 0 && fade.trailing == 0)) { return }
+    previousBounds = layer.bounds; previousFade = fade; previousFlipped = flipped
+    CATransaction.begin(); CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    guard fade.leading > 0 || fade.trailing > 0 else {
+      if layer.mask === gradient { layer.mask = nil }
+      return
+    }
+    let clear = CGColor(gray: 0, alpha: 0), solid = CGColor(gray: 0, alpha: 1)
+    gradient.frame = layer.bounds
+    gradient.startPoint = horizontal ? CGPoint(x: 0, y: 0.5) : CGPoint(x: 0.5, y: 0)
+    gradient.endPoint = horizontal ? CGPoint(x: 1, y: 0.5) : CGPoint(x: 0.5, y: 1)
+    gradient.colors = [fade.leading > 0 ? clear : solid, solid, solid, fade.trailing > 0 ? clear : solid]
+    gradient.locations = [0, NSNumber(value: Double(fade.leading / length)),
+                          NSNumber(value: Double(1 - fade.trailing / length)), 1]
+    if layer.mask !== gradient { layer.mask = gradient }
+  }
+
+  func detach() {
+    NotificationCenter.default.removeObserver(self)
+    if let layer = scroll?.contentView.layer, layer.mask === gradient { layer.mask = nil }
+    scroll = nil; document = nil; previousBounds = nil; previousFade = nil; previousFlipped = nil
+  }
+}
+
+private struct WorkspaceScrollProbe: NSViewRepresentable {
+  let horizontal: Bool
+  func makeNSView(context: Context) -> Probe { Probe(horizontal: horizontal) }
+  func updateNSView(_ view: Probe, context: Context) { view.bindLater() }
+  static func dismantleNSView(_ view: Probe, coordinator: ()) { view.decoration.detach() }
+
+  final class Probe: NSView {
+    let decoration: WorkspaceScrollDecoration
+    private var queued = false
+    init(horizontal: Bool) { decoration = WorkspaceScrollDecoration(horizontal: horizontal); super.init(frame: .zero) }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      if window == nil { decoration.detach() } else { bindLater() }
+    }
+    override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); bindLater() }
+    func bindLater() {
+      guard !queued else { return }
+      queued = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.queued = false
+        guard self.window != nil, let scroll = self.enclosingScrollView else { return }
+        self.decoration.attach(to: scroll)
+        self.decoration.scheduleRefresh()
+      }
+    }
+  }
+}
+
+/// The one multiline form field uses a native editor so its actual inner clip
+/// receives the same decoration, without intercepting text input or scrolling.
+struct WorkspaceMultilineEditor: NSViewRepresentable {
+  @Binding var text: String
+  let label: String
+  func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+  func makeNSView(context: Context) -> NSScrollView {
+    let scroll = NSTextView.scrollableTextView()
+    scroll.borderType = .noBorder
+    guard let editor = scroll.documentView as? NSTextView else { return scroll }
+    editor.font = .systemFont(ofSize: NSFont.systemFontSize)
+    editor.isRichText = false
+    editor.importsGraphics = false
+    editor.allowsUndo = true
+    editor.string = text
+    editor.delegate = context.coordinator
+    editor.setAccessibilityLabel(label)
+    context.coordinator.decoration.attach(to: scroll)
+    return scroll
+  }
+  func updateNSView(_ scroll: NSScrollView, context: Context) {
+    context.coordinator.text = $text
+    guard let editor = scroll.documentView as? NSTextView else { return }
+    editor.setAccessibilityLabel(label)
+    if editor.string != text && !editor.hasMarkedText() {
+      let selection = editor.selectedRange()
+      editor.string = text
+      let length = (text as NSString).length
+      let start = min(selection.location, length)
+      editor.setSelectedRange(NSRange(location: start, length: min(selection.length, length - start)))
+    }
+    context.coordinator.decoration.scheduleRefresh()
+  }
+  static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+    (scroll.documentView as? NSTextView)?.delegate = nil
+    coordinator.decoration.detach()
+  }
+  @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
+    var text: Binding<String>
+    let decoration = WorkspaceScrollDecoration()
+    init(text: Binding<String>) { self.text = text }
+    func textDidChange(_ notification: Notification) {
+      if let editor = notification.object as? NSTextView, text.wrappedValue != editor.string {
+        text.wrappedValue = editor.string
+      }
+    }
+  }
+}

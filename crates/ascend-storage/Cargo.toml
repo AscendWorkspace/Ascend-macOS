@@ -1,0 +1,16 @@
+[package]
+name = "ascend-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ascend-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+rusqlite = { version = "0.42", features = ["bundled", "backup"] }
+csv = "1"
+sha2 = { version = "0.11", default-features = false }
+

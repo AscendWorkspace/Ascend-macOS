@@ -1,0 +1,447 @@
+import AppKit
+import Combine
+import Foundation
+
+extension Notification.Name { static let ascendSave = Notification.Name("dev.ascend.save") }
+
+private final class WeakReference<T: AnyObject> {
+  weak var value: T?
+  init(_ value: T?) { self.value = value }
+}
+
+@main struct StabilityTests {
+  static func main() {
+    // AppKit calls in this process must see a real main run loop. Without it, CI's
+    // macOS runner hits a libdispatch queue check and the test dies with SIGTRAP.
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    Task { @MainActor in
+      do {
+        try await run()
+        fflush(stdout)
+        exit(0)
+      } catch {
+        fputs("StabilityTests failed: \(error)\n", stderr)
+        fflush(stderr)
+        exit(1)
+      }
+    }
+    NSApplication.shared.run()
+  }
+  @MainActor static func request(_ engine: EngineProcess, _ payload: [String: any Sendable]) async -> Result<
+    Response, Error
+  > {
+    await withCheckedContinuation { continuation in
+      engine.send(payload) { continuation.resume(returning: $0) }
+    }
+  }
+  private static func fail(_ message: String) -> Never {
+    fputs("StabilityTests: \(message)\n", stderr)
+    fflush(stderr)
+    exit(1)
+  }
+  private static func require(_ condition: Bool, _ message: String) {
+    if !condition { fail(message) }
+  }
+  private static func mark(_ name: String) {
+    fputs("stage \(name)\n", stderr)
+    fflush(stderr)
+  }
+  private static func waitReleased<T: AnyObject>(_ ref: WeakReference<T>, _ message: String) async throws {
+    for _ in 0..<250 {
+      if ref.value == nil { return }
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    require(false, message)
+  }
+  @MainActor private static func checkSessionEffects(in directory: URL) async throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let engine = try EngineProcess(executableURL: root.appendingPathComponent("target/release/ascend-engine"),
+                                   arguments: ["--data-dir", directory.path])
+    let store = Store(engine: engine, startMonitoring: false)
+    defer { store.shutdown() }
+
+    func waitForReply() async throws {
+      for _ in 0..<500 where store.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+      require(!store.busy, "Session command timed out")
+    }
+    try await waitForReply()
+    store.send("preview_import", ["path": root.appendingPathComponent("fixtures/sample-profile.json").path])
+    try await waitForReply()
+    store.send("confirm_import")
+    try await waitForReply()
+    require(store.motionCue == nil, "Import replayed a session effect")
+    guard let quest = store.state?.quests.first(where: { $0.kind != "Habit" && store.available($0) })
+    else { fail("Test profile has no available quest") }
+    store.startSession(quest.id)
+    try await waitForReply()
+    guard let active = store.state?.active else { fail("Session did not start") }
+    require(store.motionCue?.effect == .started, "Missing confirmed start")
+    // A compact clock tick must update the clock without publishing the full
+    // profile snapshot or repeatedly setting the unchanged busy flag.
+    var profileUpdates = 0, busyUpdates = 0, clockUpdates = 0
+    let profileObserver = store.$stateSnapshot.dropFirst().sink { _ in profileUpdates += 1 }
+    let busyObserver = store.$busy.dropFirst().sink { _ in busyUpdates += 1 }
+    let clockObserver = store.sessionTime.$elapsedSeconds.dropFirst().sink { _ in clockUpdates += 1 }
+    try await Task.sleep(nanoseconds: 1_300_000_000)
+    var tickDone = false
+    store.send("tick") { tickDone = true }
+    for _ in 0..<500 where !tickDone { try await Task.sleep(nanoseconds: 10_000_000) }
+    profileObserver.cancel(); busyObserver.cancel(); clockObserver.cancel()
+    require(tickDone && clockUpdates == 1 && profileUpdates == 0 && busyUpdates == 0,
+            "Clock-only tick invalidated the profile or busy state")
+    require(store.state?.active?.elapsed_seconds == store.sessionTime.elapsedSeconds && store.sessionTime.elapsedSeconds > 0,
+            "Clock-only tick lost authoritative elapsed time")
+    store.send("notes", ["id": active.id, "text": "Draft"])
+    require(store.latestNotes(for: active) == "Draft", "Reopening an editor lost its pending draft")
+    store.finish()
+    try await waitForReply()
+    require(store.sheet != nil && store.state?.active?.running == false, "Finish did not pause for review")
+    require(store.motionCue?.effect != .completed, "Opening the form rewarded an unsaved session")
+    store.sheet = nil
+    var payload: [String: any Sendable] = ["id": active.id, "quest_id": quest.id, "seconds": 60,
+                                  "result": "", "finish": false]
+    store.send("complete", payload)
+    try await waitForReply()
+    require(store.error != nil && store.motionCue?.effect != .completed, "Rejected save played completion")
+    store.error = nil
+    payload["result"] = "Practice review"
+    store.send("complete", payload)
+    try await waitForReply()
+    let completion = store.motionCue
+    require(completion?.effect == .completed && completion?.sessionID == active.id, "Missing saved event")
+    store.send("complete", payload)
+    try await waitForReply()
+    require(store.motionCue == completion, "Idempotent save replayed its effect")
+    store.startSession(quest.id)
+    try await waitForReply()
+    store.send("reset_timer")
+    try await waitForReply()
+    require(store.motionCue?.effect == .reset && store.state?.active?.elapsed_seconds == 0, "Invalid reset")
+    guard let next = store.state?.active else { fail("Reset dropped session") }
+    store.send("discard_session", ["id": next.id])
+    try await waitForReply()
+    require(store.motionCue?.effect == .cancelled && store.state?.active == nil, "Invalid discard")
+
+    guard let workspace = store.aiWorkspace else { fail("Missing workspace for plan validation") }
+    let countBeforePlan = store.state?.quests.count
+    let created = AIQuestBatchCreate(ref: "new:chapter", title: "Test chapter", outcome: "Complete the chapter",
+      skill_id: quest.skill_id, minutes: 60, planned_sessions: 3, priority: 2, difficulty: 1,
+      steps: ["Rewrite", "Examples", "Practice", "Extra practice"], dependencies: [])
+    let plan = AIPendingPlan(id: UUID(), workspace: workspace,
+      batch: AIQuestBatch(creates: [created], updates: [], deletes: []), archives: [], referenceTitles: [:])
+    try await store.validateAIQuestPlan(plan)
+    require(store.state?.quests.count == countBeforePlan, "Preview changed the profile")
+    let receipt = try await store.applyAIQuestPlan(plan)
+    let recovered = try await store.aiReceipt(for: plan)
+    require(receipt.created == 1 && recovered?.quest_ids == receipt.quest_ids, "IPC lost the committed operation")
+    require(store.state?.quests.last(where: { $0.title == created.title })?.sessionTarget == 3,
+            "The typed IPC plan changed quest parameters")
+
+    guard let state = store.state, let updatedWorkspace = store.aiWorkspace,
+          let id = receipt.quest_ids.first?.id, let original = state.quest(id),
+          let skill = state.skills.first(where: { $0.id != original.skill_id && $0.domain != "Recovery" }) else {
+      fail("Missing profile records for the edit test")
+    }
+    let prompt = "Update the chapter and move it to the other skill"
+    let arguments = """
+      {"updates":[{"id":"\(id)","title":"Advanced chapter","outcome":"Complete the exercises","skill_id":"\(skill.id)",
+      "kind":"Project","minutes":45,"planned_sessions":2,"priority":3,"difficulty":1.5,"bonus_milli":1000,
+      "deadline":"2030-01-03","steps":["Read the chapter","Practice"],"completed_step_indices":[0],
+      "dependencies":["\(quest.id)"],"status":"Paused"}]}
+      """
+    guard let raw = AIStreamParser.decodePlan(arguments) else { fail("Quest editor fields did not parse") }
+    let context = try AIContext.plannerSnapshot(state: state, summary: store.summary, prompt: prompt, focusSkill: nil,
+      referencedQuests: [id], dialogue: [])
+    let edit = try AIContext.prepareProposal(raw, state: state, context: context, permissions: .all, scope: nil, prompt: prompt)
+    let editPlan = AIPendingPlan(id: UUID(), workspace: updatedWorkspace, batch: edit.batch, archives: edit.archives, referenceTitles: [:])
+    try await store.validateAIQuestPlan(editPlan)
+    require(store.state?.quest(id) == original, "Validation wrote an unconfirmed quest edit")
+    let editReceipt = try await store.applyAIQuestPlan(editPlan)
+    guard let saved = store.state?.quest(id) else { fail("Missing edited quest") }
+    require(editReceipt.updated == 1 && saved.title == "Advanced chapter" && saved.outcome == "Complete the exercises"
+      && saved.skill_id == skill.id && saved.kind == "Project" && saved.estimate_minutes == 45 && saved.sessionTarget == 2
+      && saved.priority == 3 && saved.difficulty == 1.5 && saved.bonus_milli == 1000 && saved.deadline == "2030-01-03"
+      && saved.dependencies == [quest.id] && saved.status == "Paused"
+      && saved.questSteps.map(\.title) == ["Read the chapter", "Practice"] && saved.questSteps.map(\.done) == [true, false],
+      "The confirmed plan lost a quest editor field")
+  }
+
+  @MainActor static func run() async throws {
+    mark("delayed Keychain")
+    let allowRead = DispatchSemaphore(value: 0)
+    let ai = AIService { account in
+      precondition(!Thread.isMainThread, "Startup Keychain reads must not block drawing")
+      if account == "chatgpt" {
+        guard allowRead.wait(timeout: .now() + 5) == .success else { fail("Main thread blocked by Keychain") }
+        throw CocoaError(.fileReadNoPermission)
+      }
+      return Data("test-key".utf8)
+    }
+    require(ai.loadingCredentials, "AI should wait for the account snapshot")
+    allowRead.signal()
+    for _ in 0..<250 where ai.loadingCredentials { try await Task.sleep(nanoseconds: 20_000_000) }
+    require(!ai.loadingCredentials && ai.hasKey && ai.error != nil, "A failed provider hid the other account")
+    mark("start")
+    let args = CommandLine.arguments
+    let python = URL(fileURLWithPath: args[1])
+    let fixture = args[2]
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    mark("confirmed session effects")
+    try await checkSessionEffects(in: directory.appendingPathComponent("motion-profile"))
+    mark("failures")
+    for mode in ["hang", "partial", "oversized", "malformed", "exit", "blocked_write"] {
+      let engine = try EngineProcess(
+        executableURL: python, arguments: [fixture, mode, "-"], timeout: 0.5, maxResponseBytes: 1024
+      )
+      let started = ProcessInfo.processInfo.systemUptime
+      let result = await request(
+        engine,
+        [
+          "command": "load",
+          "text": mode == "blocked_write" ? String(repeating: "x", count: 2_000_000) : "",
+        ])
+      if case .failure = result {} else { require(false, "Expected bounded failure for \(mode)") }
+      require(ProcessInfo.processInfo.systemUptime - started < 8, "Unbounded pipe wait: \(mode)")
+      engine.shutdown()
+    }
+    mark("healthy")
+    let healthy = try EngineProcess(executableURL: python, arguments: [fixture, "slow", "-"])
+    if case .failure = await request(healthy, ["command": "settings", "value": Double.nan]) {} else {
+      require(false, "Non-finite values must fail before writing to the pipe")
+    }
+    if case .success = await request(healthy, ["command": "load"]) {} else {
+      require(false, "Invalid form values must not shut down a healthy engine")
+    }
+    healthy.shutdown()
+
+    // Cancellation wakes a blocked read, without blocking the main actor or leaking its owner.
+    var transport: EngineProcess? = try EngineProcess(
+      executableURL: python, arguments: [fixture, "hang", "-"], timeout: 30)
+    let releasedTransport = WeakReference(transport)
+    let cancellation = Task { @MainActor [engine = transport!] in
+      await request(engine, ["command": "load"])
+    }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    transport?.shutdown()
+    transport = nil
+    if case .failure = await cancellation.value {} else {
+      require(false, "Cancellation did not reach pending read")
+    }
+    try await waitReleased(releasedTransport, "IPC transport retained after cancellation")
+
+    mark("deferred")
+    var deferredStore: Store? = Store(startMonitoring: false)
+    let releasedDeferredStore = WeakReference(deferredStore)
+    deferredStore = nil
+    try await waitReleased(releasedDeferredStore, "Deferred startup retained an unused Store")
+
+    mark("notes")
+    let log = directory.appendingPathComponent("commands.jsonl")
+    var store: Store? = Store(
+      engine: try EngineProcess(executableURL: python, arguments: [fixture, "slow", log.path]),
+      startMonitoring: false)
+    let releasedStore = WeakReference(store)
+    for index in 0..<10_000 { store?.send("notes", ["text": "note \(index)"]) }
+    var finalAction = false
+    store?.send("backup") { finalAction = true }
+    require(store?.busy == true, "Backup did not mark the store busy")
+    for _ in 0..<500 {
+      if finalAction { break }
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    require(finalAction && store?.busy == false, "Queue did not finish in order")
+    let commands = try String(contentsOf: log).split(separator: "\n").map {
+      try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+    }
+    require(commands.count == 3, "Keystrokes created an unbounded IPC backlog")
+    require(commands[1]["text"] as? String == "note 9999", "Latest note was not the one sent")
+    require(commands[2]["command"] as? String == "backup", "Backup did not follow the coalesced note")
+    for _ in 0..<20 { store?.send("pause") }
+    while store?.busy == true { try await Task.sleep(nanoseconds: 20_000_000) }
+    let toggleLog = try String(contentsOf: log).split(separator: "\n").filter { $0.contains("pause") }
+    require(toggleLog.count == 1, "Rapid clicks enqueued duplicate toggle commands")
+    store?.cancelImport()
+    var importConfirmed = false
+    store?.send("confirm_import") { importConfirmed = true }
+    for _ in 0..<500 {
+      if importConfirmed { break }
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    require(importConfirmed, "Import confirmation did not reach the engine")
+    let importLog = try String(contentsOf: log)
+    require(
+      !importLog.contains("cancel_import"), "Dismissal cancelled Replace before its action")
+    store?.cancelImport()
+    var cancelDelivered = false
+    for _ in 0..<500 {
+      cancelDelivered = try String(contentsOf: log).contains("cancel_import")
+      if cancelDelivered { break }
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    require(cancelDelivered, "Explicit cancel did not reach the engine")
+    store?.skillSelection = ["one", "two", "three"]
+    store?.deleteSelectedSkills()
+    for _ in 0..<500 {
+      if store?.skillSelection.isEmpty == true { break }
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    require(store?.skillSelection.isEmpty == true, "Skill deletion did not clear the selection")
+    store = nil
+    try await waitReleased(releasedStore, "Store retained after recursive skill deletion")
+
+    mark("presence")
+    let presenceLog = directory.appendingPathComponent("presence.jsonl")
+    var presenceStore: Store? = Store(
+      engine: try EngineProcess(executableURL: python, arguments: [fixture, "slow", presenceLog.path]),
+      startMonitoring: false)
+    let releasedPresenceStore = WeakReference(presenceStore)
+    for index in 0..<10_000 {
+      presenceStore?.send("presence", ["id": "session", "present": index < 9999, "observed_at_ms": index])
+    }
+    var presenceFinished = false
+    presenceStore?.send("backup") { presenceFinished = true }
+    for _ in 0..<500 {
+      if presenceFinished { break }
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    require(presenceFinished, "Presence queue did not finish")
+    let presenceCommands = try String(contentsOf: presenceLog).split(separator: "\n").map {
+      try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+    }
+    require(presenceCommands.count == 3, "Presence created an unbounded IPC backlog")
+    require(presenceCommands[1]["present"] as? Bool == false, "A queued positive replaced the latest absence")
+    require(presenceCommands[1]["observed_at_ms"] as? Int == 9999, "Latest presence observation was dropped")
+    presenceStore = nil
+    try await waitReleased(releasedPresenceStore, "Presence callback retained the Store")
+
+    mark("exit")
+    let exitLog = directory.appendingPathComponent("exit.jsonl")
+    var exitStore: Store? = Store(
+      engine: try EngineProcess(
+        executableURL: python,
+        arguments: [fixture, "slow", exitLog.path]), startMonitoring: false)
+    let releasedExitStore = WeakReference(exitStore)
+    for index in 0..<10_000 { exitStore?.send("notes", ["text": "exit note \(index)"]) }
+    await withCheckedContinuation { continuation in
+      exitStore?.prepareToTerminate { continuation.resume() }
+    }
+    let saved = try String(contentsOf: exitLog)
+    require(saved.contains("exit note 9999"), "Termination lost the coalesced draft")
+    exitStore = nil
+    try await waitReleased(releasedExitStore, "Termination retained the Store")
+
+    mark("focus")
+    // Browser automation must not strand utility threads or accumulate blocked pipes.
+    let browserCases: [(String, FocusSiteObservation)] = [
+      ("focus_ok", .observed("example.com")), ("focus_long_url", .observed("example.com")),
+      ("focus_blank", .observed(nil)), ("focus_failed", .unavailable),
+      ("focus_flood", .unavailable), ("focus_stubborn", .unavailable),
+    ]
+    for (mode, expected) in browserCases {
+      let started = ProcessInfo.processInfo.systemUptime
+      let observation = await withCheckedContinuation { continuation in
+        FocusBrowser.readOutput(executable: python, arguments: [fixture, mode, "-"], timeout: 0.3) {
+          continuation.resume(returning: $0)
+        }
+      }
+      require(observation == expected, "Unexpected browser result for \(mode)")
+      require(ProcessInfo.processInfo.systemUptime - started < 8, "Browser query hung: \(mode)")
+    }
+    var browser = "com.apple.Safari"
+    var uptime: TimeInterval = 100
+    var browserReply: ((FocusSiteObservation) -> Void)?
+    var reportedSite: FocusSiteObservation?
+    let reporter = FocusReporter(currentBundle: { browser }, now: { uptime }, readHost: { _, reply in browserReply = reply })
+    reporter.onReport = { _, site in reportedSite = site }
+    reporter.sample(readSite: true)
+    require(reportedSite == .unavailable, "A pending browser query was reported as observed")
+    browserReply?(.observed("example.com"))
+    require(reportedSite == .observed("example.com"), "Focus report did not record the site")
+    reporter.sample(readSite: true)
+    browserReply?(.unavailable)
+    require(reportedSite == .unavailable, "A failed browser query retained the known site")
+    reporter.sample(readSite: true)
+    browserReply?(.observed(nil))
+    require(reportedSite == .observed(nil), "A blank browser tab was reported as unavailable")
+    uptime += 2.1
+    reporter.sample(readSite: true)
+    require(reportedSite == .unavailable, "Expired browser observations kept authorizing focus")
+    uptime += 2.1
+    browserReply?(.observed("example.com"))
+    require(reportedSite == .unavailable, "A delayed browser response authorized stale focus")
+    reporter.sample(readSite: true)
+    browser = "com.apple.TextEdit"
+    browserReply?(.observed("example.com"))
+    require(reportedSite == .unavailable, "A browser response outlived the frontmost application")
+    reporter.sample(readSite: true)
+    require(reportedSite == .observed(nil), "A non-browser app unexpectedly needed a tab check")
+    reporter.stop()
+    browser = "com.apple.Safari"
+    browserReply = nil
+    reporter.sample(readSite: true, skipSiteFor: [browser])
+    require(browserReply == nil && reportedSite == .observed(nil), "A listed browser triggered a tab check")
+
+    mark("scoped")
+    let scopedLog = directory.appendingPathComponent("scoped-notes.jsonl")
+    let scopedStore = Store(engine: try EngineProcess(executableURL: python, arguments: [fixture, "slow", scopedLog.path]), startMonitoring: false)
+    scopedStore.send("notes", ["id": "first", "text": "first draft"])
+    scopedStore.send("notes", ["id": "second", "text": "second draft"])
+    var scopedFinished = false
+    scopedStore.send("backup") { scopedFinished = true }
+    for _ in 0..<500 {
+      if scopedFinished { break }
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    let scopedCommands = try String(contentsOf: scopedLog)
+    require(scopedCommands.contains("first draft") && scopedCommands.contains("second draft"), "Note coalescing crossed session boundaries")
+    var importFinished = false
+    scopedStore.send("confirm_import") { importFinished = true }
+    for _ in 0..<500 {
+      if importFinished { break }
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    require(importFinished && scopedStore.profileGeneration == 1, "Import did not invalidate profile drafts")
+    scopedStore.shutdown()
+
+    mark("avatar")
+    let png = try Data(contentsOf: URL(fileURLWithPath: args[3])).base64EncodedString()
+    let cache = AvatarImages()
+    guard let image = cache.image(for: png) else {
+      fail("Avatar fixture did not decode")
+    }
+    for _ in 0..<10_000 {
+      autoreleasepool { require(cache.image(for: png) === image, "Avatar cache allocated a new image") }
+    }
+    guard let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+      fail("Avatar bitmap missing")
+    }
+    require(bitmap.width <= 512 && bitmap.height <= 512, "Avatar was not downscaled")
+    require(cache.image(for: "not base64") == nil, "Invalid avatar text decoded")
+    require(cache.image(for: String(repeating: "a", count: 1_048_577)) == nil, "Oversized avatar was decoded")
+    mark("monitors")
+    for _ in 0..<5 {
+      var monitored: Store? = Store(
+        engine: try EngineProcess(
+          executableURL: python,
+          arguments: [fixture, "slow", "-"]))
+      let weakMonitored = WeakReference(monitored)
+      try await Task.sleep(nanoseconds: 100_000_000)
+      monitored = nil
+      try await waitReleased(weakMonitored, "Timer/event monitor retained the Store")
+    }
+    mark("appearance")
+    for _ in 0..<100 {
+      var appearance: SystemAppearance? = SystemAppearance()
+      let weakAppearance = WeakReference(appearance)
+      appearance = nil
+      require(weakAppearance.value == nil, "Appearance observer retained its owner")
+    }
+    // Let the bounded child watchdogs finish before the test process exits.
+    try await Task.sleep(nanoseconds: 2_100_000_000)
+    print(
+      "Native stability OK: read/write timeouts, EOF, malformed/oversized frames, cancellation, 10k note edits, 10k coalesced presence signals, busy ordering, Store deallocation, bounded avatar reuse, bounded browser queries, fresh focus reports, scoped note edits, import draft invalidation"
+    )
+  }
+}
