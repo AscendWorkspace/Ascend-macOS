@@ -45,10 +45,19 @@ if [ "$1" = '--build' ]; then
     printf '#!/bin/sh\nexit 0\n' > "$2/bin/whisper-cli"
     chmod +x "$2/bin/whisper-cli"
 elif [ "$1" = '-S' ]; then
+    launcher=$(command -v ccache || true)
+    c=0; cxx=0
+    for arg in "$@"; do
+        [ "$arg" != "-DCMAKE_C_COMPILER_LAUNCHER=$launcher" ] || c=1
+        [ "$arg" != "-DCMAKE_CXX_COMPILER_LAUNCHER=$launcher" ] || cxx=1
+    done
+    [ "$c" = 1 ] && [ "$cxx" = 1 ] || exit 1
     grep -Fq 'if (loc >= (size_t) (f->stream_end - f->stream_start))' "$2/examples/stb_vorbis.c"
 fi
 CMAKE
-chmod +x "$WORK/bin/cmake"
+# A stub launcher verifies that the optional cache is passed to CMake.
+printf '#!/bin/sh\nexit 0\n' > "$WORK/bin/ccache"
+chmod +x "$WORK/bin/cmake" "$WORK/bin/ccache"
 export PATH="$WORK/bin:$PATH"
 SRC="$TEST_ROOT/target/whisper-v1.9.6"
 BUILD="$TEST_ROOT/target/whisper-build-v1.9.6"

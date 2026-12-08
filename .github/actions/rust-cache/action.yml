@@ -1,0 +1,12 @@
+name: Rust toolchain and cache
+description: Set up Rust and cache dependencies and workspace crates for the current source revision
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+    - uses: Swatinem/rust-cache@v2
+      with:
+        cache-workspace-crates: 'true'
+        key: ${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**') }}

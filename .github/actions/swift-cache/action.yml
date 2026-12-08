@@ -1,0 +1,19 @@
+name: Swift module cache
+description: Cache compiler modules only for the same SDK, compiler and checkout path
+runs:
+  using: composite
+  steps:
+    - name: Identify Swift toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        key=$( { xcodebuild -version; xcrun swiftc --version; xcrun --sdk macosx --show-sdk-path; xcrun --sdk macosx --show-sdk-build-version; printf '%s\n' "$GITHUB_WORKSPACE" "${ImageVersion:-}"; } | shasum -a 256 | cut -d ' ' -f 1)
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "ASCEND_SWIFT_CACHE_ROOT=$GITHUB_WORKSPACE/.local/ci-swift-cache" >> "$GITHUB_ENV"
+    - uses: actions/cache@v4
+      with:
+        path: .local/ci-swift-cache
+        key: swift-modules-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.key }}-${{ github.job }}-${{ hashFiles('native/Sources/*.swift', 'native/tests/*.swift', 'native/NotificationSender/*.swift', 'scripts/icon.swift') }}
+        restore-keys: |
+          swift-modules-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.key }}-${{ github.job }}-
