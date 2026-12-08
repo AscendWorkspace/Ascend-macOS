@@ -48,6 +48,10 @@ set -- -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
     -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON \
     -DGGML_OPENMP=OFF -DGGML_BLAS=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON -DWHISPER_BUILD_SERVER=OFF
+# Cache C/C++ compilation when available, without changing source validation.
+# Explicitly clear old launchers when ccache is no longer installed.
+CCACHE_LAUNCHER=$(command -v ccache || true)
+set -- "$@" "-DCMAKE_C_COMPILER_LAUNCHER=$CCACHE_LAUNCHER" "-DCMAKE_CXX_COMPILER_LAUNCHER=$CCACHE_LAUNCHER"
 # CMake 4 can raise Whisper's policy floor without modifying the pinned checkout.
 if cmake --help-variable CMAKE_POLICY_VERSION_MINIMUM >/dev/null 2>&1; then
     set -- "$@" -DCMAKE_POLICY_VERSION_MINIMUM=3.10

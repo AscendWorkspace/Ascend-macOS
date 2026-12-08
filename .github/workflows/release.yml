@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Verify release
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    name: Package DMG and ZIP
+    needs: checks
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ASCEND-macos
+          path: dist
+      - name: Extract verified app
+        run: tar -xzf dist/ASCEND-macos.tar.gz -C dist
+      - name: Validate release tag and app version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Expected a version tag such as v0.8.0-beta.1 or v1.0.0: $tag" >&2
+            exit 1
+          fi
+          expected="${tag#v}"
+          expected="${expected%%-*}"
+          actual=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/ASCEND.app/Contents/Info.plist)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "App version $actual does not match tag $tag (expected $expected)." >&2
+            exit 1
+          fi
+      - run: ./scripts/package-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ASCEND-release
+          path: |
+            dist/Ascend-macOS-arm64.dmg
+            dist/Ascend-macOS-arm64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  draft:
+    name: Create draft GitHub Release
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ASCEND-release
+          path: release
+      - name: Create draft and attach packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          cd release
+          sha256sum -c SHA256SUMS.txt
+          # Do not silently overwrite a previously created release.
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; download the verified ASCEND-release artifact and attach it manually." >&2
+            exit 1
+          fi
+          args=()
+          if [[ "$tag" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$tag" Ascend-macOS-arm64.dmg Ascend-macOS-arm64.zip SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft "${args[@]}" \
+            --title "Ascend for macOS $tag" \
+            --notes 'Apple Silicon build. This automated build is ad-hoc signed and is not notarized by Apple. Review and edit the release notes before publishing.'

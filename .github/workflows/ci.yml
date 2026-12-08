@@ -5,6 +5,8 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -19,32 +21,37 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - uses: ./.github/actions/rust-cache
+      - run: ./scripts/run-ci.sh rust
 
-  macos:
-    name: macOS app
+  build:
+    name: macOS build
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: command -v cmake >/dev/null || brew install cmake
-      - run: ./scripts/build-app.sh
-      - run: ./native/tests/run-ai.sh
-      - run: python3 native/tests/bridge_smoke.py
-      - run: ./native/tests/run-notifications.sh
-      - run: ./native/tests/run-skill-tree.sh
-      - run: ./native/tests/run-quest-tree.sh
-      - run: ./native/tests/run-sessions.sh
-      - run: ./native/tests/run-routine.sh
-      - run: ./native/tests/run-presence.sh
-      - run: ./native/tests/run-stability.sh
+      - uses: ./.github/actions/rust-cache
+      - uses: ./.github/actions/swift-cache
+      - name: Install build tools
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          command -v ccache >/dev/null || brew install ccache
+      - name: Configure Whisper compiler cache
+        id: whisper
+        shell: bash
+        run: |
+          set -euo pipefail
+          key=$( { xcodebuild -version; xcrun clang --version; xcrun --sdk macosx --show-sdk-build-version; cmake --version; ccache --version; printf '%s\n' "${ImageVersion:-}"; } | shasum -a 256 | cut -d ' ' -f 1)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "CCACHE_DIR=$GITHUB_WORKSPACE/.local/ci-ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: .local/ci-ccache
+          key: whisper-ccache-v1-${{ runner.arch }}-${{ steps.whisper.outputs.key }}-${{ hashFiles('scripts/build-whisper.sh', 'scripts/patches/**') }}
+      - run: ./scripts/run-ci.sh build
+      - name: Whisper cache statistics
+        if: always()
+        run: if command -v ccache >/dev/null; then ccache --show-stats; fi
       - name: Archive macOS app
         run: tar -czf dist/ASCEND-macos.tar.gz -C dist ASCEND.app
       - uses: actions/upload-artifact@v4
@@ -52,3 +59,46 @@ jobs:
           name: ASCEND-macos
           path: dist/ASCEND-macos.tar.gz
           if-no-files-found: error
+
+  swift:
+    name: Swift tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/swift-cache
+      - run: ./scripts/run-ci.sh swift
+
+  integration:
+    name: Integration tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-cache
+      - uses: ./.github/actions/swift-cache
+      - run: ./scripts/run-ci.sh integration
+
+  stability:
+    name: Stability tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-cache
+      - uses: ./.github/actions/swift-cache
+      - run: ./scripts/run-ci.sh stability
+
+  # Preserve the old required check name. A successful build alone is not enough.
+  macos:
+    name: macOS app
+    runs-on: ubuntu-latest
+    if: ${{ always() }}
+    needs: [build, swift, integration, stability]
+    steps:
+      - name: Require all macOS checks
+        env:
+          BUILD: ${{ needs.build.result }}
+          SWIFT: ${{ needs.swift.result }}
+          INTEGRATION: ${{ needs.integration.result }}
+          STABILITY: ${{ needs.stability.result }}
+        run: |
+          printf 'Build: %s\nSwift: %s\nIntegration: %s\nStability: %s\n' "$BUILD" "$SWIFT" "$INTEGRATION" "$STABILITY"
+          test "$BUILD" = success && test "$SWIFT" = success && test "$INTEGRATION" = success && test "$STABILITY" = success

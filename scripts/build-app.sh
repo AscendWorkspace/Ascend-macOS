@@ -18,7 +18,7 @@ mv -f "$ASCEND_APP/Contents/MacOS/.ascend-engine.$$.tmp" "$ASCEND_APP/Contents/M
 cp -R native/Resources/*.lproj "$ASCEND_APP/Contents/Resources/"
 cp assets/Info.plist "$ASCEND_APP/Contents/Info.plist"
 ASCEND_ICON=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' assets/Info.plist)
-swift -module-cache-path "$SWIFT_MODULE_CACHE" scripts/icon.swift target/ASCEND.iconset assets/ascend-logo-white.svg
+./scripts/build-icon.sh
 iconutil -c icns target/ASCEND.iconset -o "$ASCEND_APP/Contents/Resources/$ASCEND_ICON"
 cp target/ASCEND.iconset/icon_32x32@2x.png "$ASCEND_APP/Contents/Resources/ASCEND-MenuBar.png"
 rm -f "$ASCEND_APP/Contents/Resources/ASCEND.icns"
