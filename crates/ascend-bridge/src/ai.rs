@@ -133,8 +133,13 @@ impl TryFrom<AiPlanWire> for AiPlan {
         if !wire.creates.is_empty() && !wire.outline_creates.is_empty() {
             return Err("Cannot combine detailed and outline creations");
         }
-        if wire.delete_all.is_some() && (!wire.creates.is_empty() || !wire.outline_creates.is_empty()
-            || !wire.updates.is_empty() || !wire.deletes.is_empty() || !wire.archives.is_empty()) {
+        if wire.delete_all.is_some()
+            && (!wire.creates.is_empty()
+                || !wire.outline_creates.is_empty()
+                || !wire.updates.is_empty()
+                || !wire.deletes.is_empty()
+                || !wire.archives.is_empty())
+        {
             return Err("Bulk deletion must be a standalone operation");
         }
         let creates = if wire.outline_creates.is_empty() {
@@ -154,16 +159,35 @@ impl TryFrom<AiPlanWire> for AiPlan {
 impl AiPlan {
     // A standalone operation bound to the workspace revision and confirmed counts.
     // No model-generated IDs, per-quest lookup, or graph contraction is necessary.
-    fn apply_bulk_deletion(s: &mut GameState, expected: BulkDeletion) -> std::result::Result<Value, EngineError> {
+    fn apply_bulk_deletion(
+        s: &mut GameState,
+        expected: BulkDeletion,
+    ) -> std::result::Result<Value, EngineError> {
         use std::collections::HashSet;
         if s.active.is_some() {
             return Err(invalid("Stop the active session before changing its quest"));
         }
-        let protected: HashSet<_> = s.sessions.iter().map(|session| session.quest_id)
-            .chain(s.plans.iter().flat_map(|plan| plan.items.iter().map(|item| item.quest_id)))
-            .chain(s.quests.iter().filter(|quest| quest.steps.iter().any(|step| step.done)).map(|quest| quest.id))
+        let protected: HashSet<_> = s
+            .sessions
+            .iter()
+            .map(|session| session.quest_id)
+            .chain(
+                s.plans
+                    .iter()
+                    .flat_map(|plan| plan.items.iter().map(|item| item.quest_id)),
+            )
+            .chain(
+                s.quests
+                    .iter()
+                    .filter(|quest| quest.steps.iter().any(|step| step.done))
+                    .map(|quest| quest.id),
+            )
             .collect();
-        let retained = s.quests.iter().filter(|q| protected.contains(&q.id)).count();
+        let retained = s
+            .quests
+            .iter()
+            .filter(|q| protected.contains(&q.id))
+            .count();
         let deleted = s.quests.len() - retained;
         if s.quests.is_empty() || deleted != expected.deleted || retained != expected.retained {
             return Err(invalid("Quest history changed; request a new plan"));
@@ -171,11 +195,17 @@ impl AiPlan {
         let mut events = Vec::with_capacity(s.quests.len());
         s.quests.retain_mut(|q| {
             if protected.contains(&q.id) {
-                if !matches!(q.status, Status::Completed | Status::Cancelled | Status::Missed) {
+                if !matches!(
+                    q.status,
+                    Status::Completed | Status::Cancelled | Status::Missed
+                ) {
                     q.status = Status::Cancelled;
                 }
                 q.dependencies.clear();
-                events.push(("quest_archived", format!("Quest retained for history: {}", q.title)));
+                events.push((
+                    "quest_archived",
+                    format!("Quest retained for history: {}", q.title),
+                ));
                 true
             } else {
                 events.push(("quest_deleted", format!("Quest deleted: {}", q.title)));
@@ -183,7 +213,9 @@ impl AiPlan {
             }
         });
         s.validate()?;
-        for (kind, message) in events { s.event(kind, message); }
+        for (kind, message) in events {
+            s.event(kind, message);
+        }
         Ok(json!({"created":0,"updated":0,"deleted":deleted,"retained":retained,"quest_ids":[]}))
     }
 
@@ -311,17 +343,24 @@ impl AiPlan {
                     })
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            if !explicit_completion && previous
-                .iter()
-                .any(|step| step.done && !used.contains(&step.id))
+            if !explicit_completion
+                && previous
+                    .iter()
+                    .any(|step| step.done && !used.contains(&step.id))
             {
                 return Err(invalid("Keep completed quest steps when editing the plan"));
             }
             Ok(steps)
         }
-        fn set_completed_steps(steps: &mut [QuestStep], indices: Vec<usize>) -> std::result::Result<(), EngineError> {
+        fn set_completed_steps(
+            steps: &mut [QuestStep],
+            indices: Vec<usize>,
+        ) -> std::result::Result<(), EngineError> {
             let mut selected = HashSet::new();
-            if indices.into_iter().any(|i| i >= steps.len() || !selected.insert(i)) {
+            if indices
+                .into_iter()
+                .any(|i| i >= steps.len() || !selected.insert(i))
+            {
                 return Err(invalid("Invalid completed step indices"));
             }
             for (i, step) in steps.iter_mut().enumerate() {
@@ -340,7 +379,8 @@ impl AiPlan {
             }
             Ok(())
         }
-        let session_quests: HashSet<_> = s.sessions.iter().map(|session| session.quest_id).collect();
+        let session_quests: HashSet<_> =
+            s.sessions.iter().map(|session| session.quest_id).collect();
         for edit in updates {
             if let Some(status) = edit.status {
                 s.set_quest_status(edit.id, status)?;
@@ -393,7 +433,9 @@ impl AiPlan {
             }
             if let Some(skill_id) = edit.skill_id {
                 if skill_id != q.skill_id && session_quests.contains(&q.id) {
-                    return Err(invalid("Cannot move a quest with recorded sessions to another skill"));
+                    return Err(invalid(
+                        "Cannot move a quest with recorded sessions to another skill",
+                    ));
                 }
                 q.skill_id = skill_id;
             }
@@ -510,11 +552,29 @@ mod outline_tests {
         for index in 0..650 {
             let dependencies = state.quests.last().map(|q| vec![q.id]).unwrap_or_default();
             state.quests.push(Quest {
-                id: Id::new_v4(), title: format!("Quest {index}"), outcome: String::new(),
-                skill_id: skill, kind: QuestKind::Daily, priority: 2, estimate_minutes: 30,
-                planned_sessions: 1, difficulty: 1.0, bonus_milli: 0, deadline: None,
-                dependencies, steps: if index == 1 { vec![QuestStep { id: Id::new_v4(), title: "Done".into(), done: true }] } else { vec![] },
-                status: Status::Planned, created_at: Utc::now(),
+                id: Id::new_v4(),
+                title: format!("Quest {index}"),
+                outcome: String::new(),
+                skill_id: skill,
+                kind: QuestKind::Daily,
+                priority: 2,
+                estimate_minutes: 30,
+                planned_sessions: 1,
+                difficulty: 1.0,
+                bonus_milli: 0,
+                deadline: None,
+                dependencies,
+                steps: if index == 1 {
+                    vec![QuestStep {
+                        id: Id::new_v4(),
+                        title: "Done".into(),
+                        done: true,
+                    }]
+                } else {
+                    vec![]
+                },
+                status: Status::Planned,
+                created_at: Utc::now(),
             });
         }
         let kept = state.quests[1].id;
@@ -522,10 +582,19 @@ mod outline_tests {
         let mut mixed = wire.clone();
         mixed["deletes"] = json!([kept]);
         assert!(serde_json::from_value::<AiPlan>(mixed).is_err());
-        let mut stale = wire.clone(); stale["delete_all"]["deleted"] = json!(648);
-        assert!(serde_json::from_value::<AiPlan>(stale).unwrap().apply(&mut state).is_err());
+        let mut stale = wire.clone();
+        stale["delete_all"]["deleted"] = json!(648);
+        assert!(
+            serde_json::from_value::<AiPlan>(stale)
+                .unwrap()
+                .apply(&mut state)
+                .is_err()
+        );
         assert_eq!(state.quests.len(), 650);
-        let receipt = serde_json::from_value::<AiPlan>(wire).unwrap().apply(&mut state).unwrap();
+        let receipt = serde_json::from_value::<AiPlan>(wire)
+            .unwrap()
+            .apply(&mut state)
+            .unwrap();
         assert_eq!(receipt["deleted"], json!(649));
         assert_eq!(receipt["retained"], json!(1));
         assert_eq!(state.quests.len(), 1);

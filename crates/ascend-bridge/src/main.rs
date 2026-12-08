@@ -1295,8 +1295,10 @@ mod tests {
             "steps":[{"id":Id::new_v4(),"title":"Read","done":false},{"id":done,"title":"Read","done":true}]}))).unwrap();
         let id = engine.state.quests[0].id;
         engine
-            .run(cmd(json!({"command":"complete","id":Id::new_v4(),"quest_id":id,
-                "seconds":1800,"result":"Saved practice","finish":false})))
+            .run(cmd(
+                json!({"command":"complete","id":Id::new_v4(),"quest_id":id,
+                "seconds":1800,"result":"Saved practice","finish":false}),
+            ))
             .unwrap();
         let sessions_before = engine.state.sessions.clone();
         let xp_before = engine.state.character_xp_milli;
