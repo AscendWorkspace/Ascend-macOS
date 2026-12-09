@@ -17,7 +17,6 @@ jobs:
     name: Package DMG and ZIP
     needs: checks
     environment: release
-    env:
     runs-on: macos-26
     timeout-minutes: 30
     steps:
