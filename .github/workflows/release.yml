@@ -18,7 +18,6 @@ jobs:
     needs: checks
     environment: release
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     runs-on: macos-26
     timeout-minutes: 30
     steps:
