@@ -19,6 +19,13 @@ struct ChatGPTCredentials: Codable, Sendable {
   var authorized: Bool { !accessToken.isEmpty && scope.split(separator: " ").contains("chatgpt.tokens.use.direct") }
 }
 
+struct ChatGPTOAuthError: LocalizedError {
+  let status: Int
+  let code: String?
+  var terminal: Bool { [400, 401, 403].contains(status) && ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused", "invalid_token"].contains(code ?? "") }
+  var errorDescription: String? { L(terminal ? "Reconnect ChatGPT in Settings. Your local conversation is preserved." : "ChatGPT authorization failed.") }
+}
+
 struct AIKeychain {
   private static func query(_ name: String) -> [String: Any] {
     [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "ASCEND.AI",
@@ -164,13 +171,16 @@ private struct OIDCTokens: Decodable {
   private func checkedData(_ request: URLRequest) async throws -> Data {
     let (bytes, response) = try await session.bytes(for: request)
     defer { bytes.task.cancel() }
-    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-      throw AIProblem("ChatGPT authorization failed.")
-    }
+    guard let http = response as? HTTPURLResponse else { throw AIProblem("Invalid authorization response.") }
     var data = Data()
     for try await byte in bytes {
       guard data.count < 262_144 else { throw AIProblem("Invalid authorization response.") }
       data.append(byte)
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      let code = object?["error"] as? String
+      throw ChatGPTOAuthError(status: http.statusCode, code: code.flatMap { $0.count <= 100 ? $0 : nil })
     }
     return data
   }
@@ -220,6 +230,7 @@ private struct OIDCTokens: Decodable {
           "scope": "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
           "resource": aiResource, "state": state, "nonce": nonce, "code_challenge_method": "S256",
           "code_challenge": aiBase64URL(Data(SHA256.hash(data: Data(verifier.utf8))))]
+        if previous?.authorized == false { fields["prompt"] = "consent" }
         if let previous {
           if !previous.idToken.isEmpty { fields["id_token_hint"] = previous.idToken }
           if !previous.email.isEmpty { fields["login_hint"] = previous.email }
@@ -236,15 +247,14 @@ private struct OIDCTokens: Decodable {
               values["client_id"] == nil || values["client_id"] == client else { throw AIProblem("Invalid client registration.") }
         let result = try await tokens(["grant_type": "authorization_code", "client_id": client, "code": code,
           "code_verifier": verifier, "redirect_uri": redirect, "resource": aiResource])
-        guard let id = result.id_token, let refresh = result.refresh_token, !refresh.isEmpty,
-              let scope = result.scope, scope.split(separator: " ").contains("chatgpt.tokens.use.direct") else {
+        guard let id = result.id_token else {
           throw AIProblem("ChatGPT plan permission was not granted.")
         }
         let identity = try await validate(id, client: client, nonce: nonce)
         guard previous == nil || previous?.subject == identity.subject else { throw AIProblem("ChatGPT account does not match.") }
         return ChatGPTCredentials(clientID: client, subject: identity.subject, email: identity.email,
-          accessToken: result.access_token, refreshToken: refresh, idToken: id,
-          expires: Date().addingTimeInterval(result.expires_in), scope: scope)
+          accessToken: result.access_token, refreshToken: result.refresh_token ?? "", idToken: id,
+          expires: Date().addingTimeInterval(result.expires_in), scope: result.scope ?? "")
       }
     }
     throw AIProblem("ChatGPT sign-in was cancelled.")
@@ -263,7 +273,7 @@ private struct OIDCTokens: Decodable {
       next.idToken = id
       next.email = identity.email
     }
-    guard next.authorized, !next.refreshToken.isEmpty else { throw AIProblem("ChatGPT plan permission was not granted.") }
+    guard next.authorized, !next.refreshToken.isEmpty else { throw ChatGPTOAuthError(status: 403, code: "invalid_grant") }
     return next
   }
   func revoke(_ credentials: ChatGPTCredentials) async throws {

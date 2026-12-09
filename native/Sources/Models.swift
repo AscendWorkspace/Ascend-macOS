@@ -99,14 +99,10 @@ struct DashboardPractice {
     ordered = state.quests.filter { quest in
       !quest.closed && quest.status != "Paused" && unlocked.contains(quest.id)
     }.sorted { a, b in
-      let aRank = Self.rank(a)
-      let bRank = Self.rank(b)
-      if aRank != bRank { return aRank < bRank }
-      let aDone = a.kind == "Habit" && practiced.contains(a.id)
-      let bDone = b.kind == "Habit" && practiced.contains(b.id)
-      if aDone != bDone { return !aDone }
       if a.priority != b.priority { return a.priority > b.priority }
-      return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+      let comparison = a.title.localizedCaseInsensitiveCompare(b.title)
+      if comparison != .orderedSame { return comparison == .orderedAscending }
+      return a.id < b.id
     }
   }
 
@@ -123,18 +119,16 @@ struct DashboardPractice {
     return firstAvailable
   }
 
-  private static func rank(_ quest: Quest) -> Int {
-    switch quest.kind {
-    case "Habit": 0
-    case "Daily": 1
-    default: 2
-    }
-  }
+
 }
 
 /// Use one column grid for both dashboard rows, excluding the sidebar.
 enum DashboardTopSizing {
-  static let wideThreshold: CGFloat = 1200
+  // Reserve the full-size orb and the unscaled 60 pt clock before moving
+  // the summary beside the timer. A narrow timer column is never wide mode.
+  static let minimumTimerWidth: CGFloat = 700
+  static let minimumSummaryWidth: CGFloat = 240
+  static let wideThreshold: CGFloat = minimumTimerWidth + minimumSummaryWidth + spacing
   static let lowerThreshold: CGFloat = 760
   static let spacing: CGFloat = 20
   static func orbDiameter(compact: Bool) -> CGFloat { compact ? 208 : 270 }
@@ -144,12 +138,13 @@ enum DashboardTopSizing {
   static func lowerIsWide(_ width: CGFloat) -> Bool { width >= lowerThreshold }
   static func columns(_ width: CGFloat, summaryBesideTimer: Bool) -> (left: CGFloat, right: CGFloat) {
     let available = max(0, width - spacing)
-    let left = available * (summaryBesideTimer ? 0.6 : 0.5)
+    let left = summaryBesideTimer ? max(minimumTimerWidth, min(available - minimumSummaryWidth, available * 0.6)) : available * 0.5
     return (left, available - left)
   }
   static func timerWidth(_ width: CGFloat, wide: Bool? = nil) -> CGFloat {
     (wide ?? isWide(width)) ? columns(width, summaryBesideTimer: true).left : width
   }
+  static func usesCompactTimer(_ width: CGFloat) -> Bool { timerWidth(width) < minimumTimerWidth }
   static func summaryWidth(_ width: CGFloat, wide: Bool? = nil) -> CGFloat {
     (wide ?? isWide(width)) ? columns(width, summaryBesideTimer: true).right : width
   }
@@ -469,7 +464,15 @@ struct Extra: Decodable {
 struct TimerSnapshot: Decodable {
   var active: ActiveSession?
 }
+struct EngineMetadata: Decodable {
+  var product_version: String
+  var engine_version: String
+  var protocol_version: Int
+  var build: String
+}
 struct Response: Decodable {
+  var metadata: EngineMetadata?
+  var backup_warning: String?
   var ai_workspace: AIWorkspace?
   var timer: TimerSnapshot?
   var ok: Bool
@@ -520,6 +523,7 @@ enum Sheet: Identifiable {
   case quest, skill, target
   case editSkill(String)
   case editQuest(String)
+  case editJournal(String)
   case startSession(String)
   case mastery(String)
   case finish(String, String, Int, String)
@@ -530,6 +534,7 @@ enum Sheet: Identifiable {
     switch self {
     case .quest: "quest"
     case .editQuest(let id): "edit-quest-" + id
+    case .editJournal(let id): "edit-journal-" + id
     case .startSession(let id): "start-session-" + id
     case .skill: "skill"
     case .editSkill(let id): "edit-skill-" + id

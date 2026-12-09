@@ -10,7 +10,9 @@ struct SidebarIsland: View {
   @State private var versionGesture = ProfileVersionGesture()
   @State private var versionVisible = false
   @State private var versionDismiss: Task<Void, Never>?
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityReduceMotion) private var systemReducedMotion
+  @AppStorage("motionEffects") private var motionPreference = MotionPreference.system
+  private var reduceMotion: Bool { !motionPreference.allowsAnimation(systemReduced: systemReducedMotion) }
   let profile: Profile
 
   private let inset = WorkspaceHeaderLayout.sidebarInset
@@ -95,7 +97,7 @@ struct SidebarIsland: View {
     }
     .buttonStyle(.plain)
     .focused($focusedPage, equals: page)
-    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityAddTraits(selected ? .isSelected : []).pointingHandCursor()
   }
 
   private var account: some View {
@@ -105,7 +107,7 @@ struct SidebarIsland: View {
       if versionGesture.press(at: ProcessInfo.processInfo.systemUptime) { revealVersion() }
     } label: {
       HStack(spacing: 8) {
-        ProfileAvatar(encodedImage: profile.avatar, size: 32, circular: true)
+        ProfileAvatar(encodedImage: profile.avatar, name: profile.name, size: 32, circular: true)
           .accessibilityHidden(true)
         Group {
           if profile.name.isEmpty { Text("Character") } else { Text(verbatim: profile.name) }
@@ -127,7 +129,7 @@ struct SidebarIsland: View {
     .padding(8)
     .overlay(alignment: .top) {
       if versionVisible {
-        Text(verbatim: "ASCEND \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
+        Text(verbatim: "ASCEND \(Bundle.main.object(forInfoDictionaryKey: "ASCENDProductVersion") as? String ?? "—")")
           .font(.system(size: 11, weight: .medium))
           .foregroundStyle(.secondary)
           .padding(.horizontal, 10).padding(.vertical, 6)
@@ -136,7 +138,7 @@ struct SidebarIsland: View {
           .transition(.opacity)
           .allowsHitTesting(false)
       }
-    }
+    }.pointingHandCursor()
   }
 
   private func revealVersion() {
@@ -263,14 +265,7 @@ private struct UnifiedWindowToolbar: NSViewRepresentable {
         toolbar.isVisible = !fullScreen
       }
 
-      // macOS 27 exposes the window-frame radius through this AppKit selector.
-      // Keep the native shape when the selector is unavailable.
-      guard #available(macOS 27, *) else { return }
-      let selector = NSSelectorFromString("_setCornerRadius:")
-      guard window.responds(to: selector), let implementation = window.method(for: selector)
-      else { return }
-      typealias SetRadius = @convention(c) (AnyObject, Selector, Double) -> Void
-      unsafeBitCast(implementation, to: SetRadius.self)(window, selector, fullScreen ? 0 : 28)
+
     }
   }
 }

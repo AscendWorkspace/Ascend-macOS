@@ -90,7 +90,7 @@ struct DailyRoutineView: View {
         .font(.system(size: 13, weight: .semibold))
         .frame(width: 28, height: 28)
     }
-    .buttonStyle(DashboardOutlineButton())
+    .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
     .disabled(store.busy || adding || items.count >= RoutineDraft.maxItems)
     .accessibilityLabel("Add item")
     .help("Add item")
@@ -169,13 +169,13 @@ struct RoutineDraftList: View {
             rows.removeAll { $0.id == id }
           } label: {
             Image(systemName: "minus.circle").font(.system(size: 15)).foregroundStyle(.secondary)
-          }.buttonStyle(.borderless).disabled(rows.count <= 1)
+          }.buttonStyle(.borderless).pointingHandCursor().disabled(rows.count <= 1)
             .help("Remove routine item").accessibilityLabel("Remove routine item")
         }
       }
       Button { rows.append(RoutineDraftItem()) } label: {
         Label("Add item", systemImage: "plus")
-      }.buttonStyle(.borderless).disabled(rows.count >= RoutineDraft.maxItems).padding(.top, 2)
+      }.buttonStyle(.borderless).pointingHandCursor().disabled(rows.count >= RoutineDraft.maxItems).padding(.top, 2)
     }
   }
   private func placeholder(_ id: UUID) -> String {
@@ -202,6 +202,6 @@ private struct DashboardCheckboxStyle: ToggleStyle {
       }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
     }.buttonStyle(.plain)
       .accessibilityValue(Text(L(configuration.isOn ? "Checked" : "Unchecked")))
-      .accessibilityAddTraits(configuration.isOn ? .isSelected : [])
+      .accessibilityAddTraits(configuration.isOn ? .isSelected : []).pointingHandCursor()
   }
 }

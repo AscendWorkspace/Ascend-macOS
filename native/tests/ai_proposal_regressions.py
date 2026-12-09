@@ -30,7 +30,7 @@ assert 'message.createdSchedules?.reduce' in conversation
 # The deterministic read helpers run before remote routing, with context enabled.
 assert 'if share, let state = store.state,' in service
 assert service.index('AIContext.deterministicReadReply(prompt: clean') < service.index('let result = try await infer(')
-assert 'let permissions: AIQuestPermissions? = share ? (sameFieldReference == nil ? .all : .update) : nil' in service
+assert 'AIRequestPolicy.permissions(sharing: share, sameField: sameFieldReference != nil)' in service
 assert 'editReference: sameFieldReference' in path
 assert 'editReference.plannerGuidance' in service
 assert 'classifyRemotely(' not in service and 'let intent = route' in service

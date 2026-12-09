@@ -158,6 +158,7 @@ private struct WorkspaceScrollProbe: NSViewRepresentable {
 struct WorkspaceMultilineEditor: NSViewRepresentable {
   @Binding var text: String
   let label: String
+  var initiallyFocused = false
   func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = NSTextView.scrollableTextView()
@@ -171,12 +172,17 @@ struct WorkspaceMultilineEditor: NSViewRepresentable {
     editor.delegate = context.coordinator
     editor.setAccessibilityLabel(label)
     context.coordinator.decoration.attach(to: scroll)
+    if initiallyFocused {
+      editor.textContainerInset = NSSize(width: 12, height: 12)
+      context.coordinator.requestFocus(editor)
+    }
     return scroll
   }
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     context.coordinator.text = $text
     guard let editor = scroll.documentView as? NSTextView else { return }
     editor.setAccessibilityLabel(label)
+    if initiallyFocused { context.coordinator.requestFocus(editor) }
     if editor.string != text && !editor.hasMarkedText() {
       let selection = editor.selectedRange()
       editor.string = text
@@ -193,6 +199,21 @@ struct WorkspaceMultilineEditor: NSViewRepresentable {
   @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
     var text: Binding<String>
     let decoration = WorkspaceScrollDecoration()
+    private var didFocus = false
+    private var focusPending = false
+    func requestFocus(_ editor: NSTextView) {
+      guard !didFocus, !focusPending else { return }
+      focusPending = true
+      // Wait until AppKit has left context-menu tracking before claiming focus.
+      RunLoop.main.perform(inModes: [.default]) { [weak self, weak editor] in
+        MainActor.assumeIsolated {
+          guard let self else { return }
+          self.focusPending = false
+          guard let editor, let window = editor.window else { return }
+          self.didFocus = window.makeFirstResponder(editor)
+        }
+      }
+    }
     init(text: Binding<String>) { self.text = text }
     func textDidChange(_ notification: Notification) {
       if let editor = notification.object as? NSTextView, text.wrappedValue != editor.string {

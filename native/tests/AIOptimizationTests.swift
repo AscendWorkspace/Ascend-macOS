@@ -15,6 +15,13 @@ import Foundation
     let model = AIModel(id: "gpt-6-luna", name: "Luna", reasoningLevels: ["none", "low", "medium", "high"])
     let input = [["role":"user", "content":"Context"], ["role":"user", "content":"Create 60 quests"]]
     let instructions = "Stable developer prompt"
+    for (sharing, sameField, expected) in [(false, false, nil), (true, false, AIQuestPermissions.all), (true, true, AIQuestPermissions.update)] {
+      let permission = AIRequestPolicy.permissions(sharing: sharing, sameField: sameField)
+      check(permission == expected, "actual service request policy")
+      let wire = try object(AIRequestWire.body(model: model, oauth: false, instructions: instructions,
+        input: [["role":"user", "content":"Explain my plan"]], reasoning: "low", tool: permission, outputLimit: 1000))
+      check((wire["tools"] != nil) == sharing, "actual planner wire tools follow context opt-in")
+    }
     let first = try AIRequestWire.body(model: model, oauth: false, instructions: instructions, input: input + [["role":"developer", "content":AIFastTreePlan.outlineInstruction]], reasoning: "medium", tool: .all, outputLimit: 32000, explicitCache: true, sharedPrefixAt: 1)
     let second = try AIRequestWire.body(model: model, oauth: false, instructions: instructions, input: input + [["role":"developer", "content":"Fill only missing quest details"]], reasoning: "low", tool: .all, outputLimit: 12000, explicitCache: true, sharedPrefixAt: 1)
     let a = try object(first), b = try object(second)

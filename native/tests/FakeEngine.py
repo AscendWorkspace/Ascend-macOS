@@ -41,13 +41,15 @@ for line in sys.stdin:
     if mode == 'malformed':
         print('invalid JSON', flush=True)
         continue
+    if mode == 'very_slow':
+        time.sleep(1.2)
     if mode == 'slow':
         time.sleep(0.04)
     if log != '-':
         with open(log, 'a') as output:
             output.write(json.dumps(command) + '\n')
     try:
-        print(json.dumps({'ok': True, 'timer': {'active': None}}), flush=True)
+        print(json.dumps({'ok': True, 'metadata': {'product_version': '0.8.0-beta.2', 'engine_version': '0.10.1', 'protocol_version': 1, 'build': '33'}, 'timer': {'active': None}}), flush=True)
     except BrokenPipeError:
         try:
             sys.stdout.close()

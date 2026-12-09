@@ -16,7 +16,6 @@ struct QuestTreeView: View {
   private let layoutKey: String
   @State private var cache = SkillTreeLayoutCache()
   @State private var selected: String?
-  @State private var stepsOpen = false
   @State private var focusRequest = UUID()
   private var layout: SkillTreeLayout { cache.layout(quests: scope.quests, key: layoutKey) }
   private var quest: Quest? { index[selected ?? ""] ?? scope.members.first }
@@ -62,7 +61,6 @@ struct QuestTreeView: View {
     }
     .onAppear(perform: normalizeSelection)
     .onChange(of: layoutKey) { _ in normalizeSelection() }
-    .onChange(of: selected) { _ in stepsOpen = false }
   }
   private func normalizeSelection() {
     let next = scope.selection(retaining: selected, fulfilled: fulfilled, unlocked: unlocked)
@@ -95,7 +93,7 @@ struct QuestTreeView: View {
           store.sheet = .mastery(skill.id)
         } label: {
           Label("Verify mastery…", systemImage: "checkmark.seal")
-        }.buttonStyle(.borderedProminent).disabled(!canVerify)
+        }.buttonStyle(.borderedProminent).pointingHandCursor().disabled(!canVerify)
       }
       HStack {
         Text(L("%d / %d quests completed", done, scope.members.count))
@@ -150,12 +148,13 @@ struct QuestTreeView: View {
               .frame(width: 48, height: 48).background(
                 current.color.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
             Spacer()
-            Label(LocalizedStringKey(current.title), systemImage: current.symbol)
-              .font(.system(size: 11)).foregroundStyle(current.color)
+            if current != .locked { Label(LocalizedStringKey(current.title), systemImage: current.symbol)
+              .font(.system(size: 11)).foregroundStyle(current.color) }
           }
           HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(quest.title).font(.system(size: 20, weight: .semibold)).fixedSize(
               horizontal: false, vertical: true)
+            if current == .locked { Image(systemName: "lock.fill").help("Locked").accessibilityLabel("Locked") }
             PencilButton(label: "Edit quest") { store.sheet = .editQuest(quest.id) }
               .disabled(store.busy)
           }
@@ -164,28 +163,13 @@ struct QuestTreeView: View {
               .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
           }
           AIDetailQuestButton(quest: quest)
-          Button {
-            withAnimation(.easeInOut(duration: 0.18)) { stepsOpen.toggle() }
-          } label: {
-            HStack(spacing: 8) {
-              Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
-                .rotationEffect(.degrees(stepsOpen ? 90 : 0))
-              Text("Steps").font(.system(size: 13, weight: .semibold))
-              Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          if stepsOpen {
-            QuestStepsEditor(quest: quest, showsHeading: false).id(quest.id)
-          }
+          CollapsibleQuestSteps(quest: quest).id(quest.id)
           if scope.externalIDs.contains(quest.id) {
             Button {
               store.openQuestTree(quest.skill_id)
             } label: {
               Label(state.skill(quest.skill_id), systemImage: "arrow.up.right.square")
-            }.buttonStyle(.borderless).help("Open source skill")
+            }.buttonStyle(.borderless).help("Open source skill").pointingHandCursor()
             HintButton(text: "Prerequisite from another skill")
           }
           HStack {
@@ -199,7 +183,7 @@ struct QuestTreeView: View {
             .font(.system(size: 11)).foregroundStyle(.secondary)
           }
           if quest.kind == "Habit" {
-            HintButton(text: "A habit counts toward this skill after 7 completed days.")
+            Text(L("A habit counts toward this skill after %d completed days.", max(7, quest.sessionTarget))).font(.caption).foregroundStyle(.secondary)
           }
           RowDivider()
           requirements(quest)
@@ -210,7 +194,7 @@ struct QuestTreeView: View {
             Button("Return to plan") {
               store.send("status", ["id": quest.id, "status": "Planned"])
             }
-            .buttonStyle(.bordered).disabled(store.busy)
+            .buttonStyle(.bordered).pointingHandCursor().disabled(store.busy)
             HintButton(
               text: "Paused and unfinished quests still block verification. Cancelled and missed quests do not."
             )
@@ -220,9 +204,9 @@ struct QuestTreeView: View {
                 store.startSession(quest.id)
               } label: {
                 Label("Start session", systemImage: "play.fill").frame(maxWidth: .infinity)
-              }.buttonStyle(.borderedProminent).controlSize(.large)
+              }.buttonStyle(.borderedProminent).controlSize(.large).pointingHandCursor()
               if !store.strictLogging {
-                Button("Log time…") { store.finish(quest) }.buttonStyle(.bordered).controlSize(.large)
+                Button("Log time…") { store.finish(quest) }.buttonStyle(.bordered).controlSize(.large).pointingHandCursor()
               }
             }.disabled(!store.canStart || store.busy)
           }
@@ -232,7 +216,7 @@ struct QuestTreeView: View {
           } label: {
             Label("Add next quest", systemImage: "plus.circle").frame(
               maxWidth: .infinity, alignment: .leading)
-          }.buttonStyle(.borderless).disabled(store.busy)
+          }.buttonStyle(.borderless).pointingHandCursor().disabled(store.busy)
           let children = scope.members.filter { $0.dependencies.contains(quest.id) }
           if !children.isEmpty {
             Text("Unlocks").font(.system(size: 13, weight: .semibold))
@@ -247,7 +231,7 @@ struct QuestTreeView: View {
                   Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(
                     .secondary)
                 }.contentShape(Rectangle())
-              }.buttonStyle(.plain)
+              }.buttonStyle(.plain).pointingHandCursor()
             }
           }
         }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -282,7 +266,7 @@ struct QuestTreeView: View {
             Spacer(minLength: 0)
             Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.secondary)
           }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(parent == nil)
+        }.buttonStyle(.plain).pointingHandCursor().disabled(parent == nil)
       }
     }
   }
@@ -382,6 +366,6 @@ private struct QuestTreeNode: View {
     }.buttonStyle(.plain).onHover { hovered = $0 }
       .accessibilityLabel("\(quest.title), \(L(status.title))")
       .accessibilityValue(L("%d saved, %d planned", saved, quest.sessionTarget))
-      .accessibilityAddTraits(selected ? .isSelected : [])
+      .accessibilityAddTraits(selected ? .isSelected : []).pointingHandCursor()
   }
 }

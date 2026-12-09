@@ -3,6 +3,8 @@ set -eu
 ASCEND_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ASCEND_ROOT"
 . "$ASCEND_ROOT/scripts/swift-cache.sh"
+./scripts/check-version.py
+./scripts/release-gate.sh "${ASCEND_RELEASE_MODE:-development}"
 ./scripts/cargo.sh build --release --locked -p ascend-bridge
 ASCEND_APP="$ASCEND_ROOT/dist/ASCEND.app"
 mkdir -p "$ASCEND_APP/Contents/MacOS" "$ASCEND_APP/Contents/Resources"
@@ -20,6 +22,7 @@ cp assets/Info.plist "$ASCEND_APP/Contents/Info.plist"
 ASCEND_ICON=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' assets/Info.plist)
 ./scripts/build-icon.sh
 iconutil -c icns target/ASCEND.iconset -o "$ASCEND_APP/Contents/Resources/$ASCEND_ICON"
+iconutil -c icns target/ASCEND-light.iconset -o "$ASCEND_APP/Contents/Resources/ASCEND-Light.icns"
 cp target/ASCEND.iconset/icon_32x32@2x.png "$ASCEND_APP/Contents/Resources/ASCEND-MenuBar.png"
 rm -f "$ASCEND_APP/Contents/Resources/ASCEND.icns"
 ASCEND_SENDER="$ASCEND_APP/Contents/Helpers/ASCEND Notifications.app"
@@ -37,6 +40,7 @@ for version_key in CFBundleShortVersionString CFBundleVersion; do
     /usr/libexec/PlistBuddy -c "Add :$version_key string $version_value" "$ASCEND_SENDER/Contents/Info.plist"
 done
 ./scripts/build-whisper.sh "$ASCEND_APP"
+python3 scripts/build-manifest.py "$ASCEND_APP"
 ASCEND_SIGNING_IDENTITY=${ASCEND_CODESIGN_IDENTITY:--}
 sign() {
     ASCEND_SIGN_TARGET=$1

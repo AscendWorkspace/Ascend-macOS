@@ -28,16 +28,45 @@ import UniformTypeIdentifiers
     return current
   }
   @Published private(set) var profileGeneration = 0
+  @Published private(set) var timerResetGeneration = 0
   @Published private(set) var aiWorkspace: AIWorkspace?
   @Published var summary: Summary?
+  @Published var journalTab = 0
   @Published var page: Page? = .dashboard
+  @Published private(set) var libraryNavigationID = UUID()
+  @Published var libraryQuestID: String?
+  @Published var librarySkillID: String?
+  @Published private(set) var libraryHistory: [(Page, String?)] = []
+  func openQuest(_ id: String) {
+    guard state?.quest(id) != nil else { return }
+    libraryHistory.append((page ?? .dashboard, page == .skills ? librarySkillID : libraryQuestID))
+    libraryQuestID = id
+    libraryNavigationID = UUID()
+    navigate(.quests)
+  }
+  func openSkill(_ id: String) {
+    guard state?.skills.contains(where: { $0.id == id }) == true else { return }
+    libraryHistory.append((page ?? .dashboard, page == .skills ? librarySkillID : libraryQuestID))
+    librarySkillID = id
+    libraryNavigationID = UUID()
+    navigate(.skills)
+  }
+  func libraryBack() {
+    guard let (page, id) = libraryHistory.popLast() else { return }
+    if page == .skills { librarySkillID = id } else if page == .quests { libraryQuestID = id }
+    libraryNavigationID = UUID()
+    navigate(page)
+  }
   @Published var questTreeSkill: String?
   var questDraftSkill: String?
   var questDraftPrerequisite: String?
   @Published var settingsFrom: Page = .character
   @Published var settingsTab: SettingsTab = .general
-  @Published var sheet: Sheet?
+  @Published var inputOverlayPresented = false
+  private(set) var sheetGeneration = 0
+  @Published var sheet: Sheet? { didSet { sheetGeneration &+= 1 } }
   @Published var error: String?
+  @Published private(set) var backupWarning: String?
   @Published var preview: ImportPreview?
   @Published var skillEditing = false
   @Published var skillSelection: Set<String> = []
@@ -56,8 +85,12 @@ import UniformTypeIdentifiers
   }
   private var pending: [Operation] = []
   private var inFlight: Operation?
+  private var protocolRejected = false
   private var stopped = false
   private var terminating = false
+  private var terminationCompletion: ((Bool) -> Void)?
+  private var terminationFailed = false
+  private var terminationID = UUID()
   init(engine suppliedEngine: EngineProcess? = nil, startMonitoring: Bool = true) {
     presence.onPresence = { [weak self] id, present, time in
       self?.send("presence", ["id": id, "present": present, "observed_at_ms": time])
@@ -101,7 +134,7 @@ import UniformTypeIdentifiers
     enqueue(command, values, then: then, result: nil)
   }
   private func enqueue(_ command: String, _ values: [String: any Sendable], then: (() -> Void)? = nil, result: ((String?, AIPlanResult?) -> Void)?) {
-    guard !stopped, !terminating || command != "apply_ai_quest_plan", engine != nil else { result?(L("The local engine is unavailable."), nil); return }
+    guard !stopped, !protocolRejected, !terminating || ["presence", "focus"].contains(command), engine != nil else { result?(L("The local engine is unavailable."), nil); return }
     if command == "pause", inFlight?.command == "pause" || pending.contains(where: { $0.command == "pause" }) { return }
     var values = values
     if command == "notes", values["id"] == nil, let activeID = state?.active?.id {
@@ -136,6 +169,10 @@ import UniformTypeIdentifiers
     if busy != next { busy = next }
   }
   private func runNext() {
+    if terminating && inFlight == nil && pending.isEmpty {
+      finishTermination(!terminationFailed)
+      return
+    }
     guard !stopped, inFlight == nil, !pending.isEmpty, let engine else { return }
     let operation = pending.removeFirst()
     inFlight = operation
@@ -148,6 +185,7 @@ import UniformTypeIdentifiers
       self.inFlight = nil
       if operation.command == "tick" { self.tickPending = false }
       self.refreshBusy()
+      if case .failure = result { self.terminationFailed = true }
       switch result {
       case .failure(let error):
         self.presence.end()
@@ -160,6 +198,20 @@ import UniformTypeIdentifiers
         operation.result?(error.localizedDescription, nil)
         for item in abandoned { item.result?(error.localizedDescription, nil) }
       case .success(let response):
+        if response.ok { self.backupWarning = response.backup_warning }
+        if (operation.command == "load" && response.ok && response.metadata == nil) || response.metadata.map({ $0.protocol_version != 1 }) == true {
+          self.engineUnavailable = true
+          self.protocolRejected = true
+          self.error = L("Incompatible local engine protocol.")
+          let rejected = self.pending
+          self.pending.removeAll()
+          self.engine?.shutdown()
+          for item in rejected { item.result?(self.error, nil) }
+          operation.result?(self.error, nil)
+          self.terminationFailed = true
+          self.runNext()
+          return
+        }
         if response.ok {
           if self.engineUnavailable && (response.state != nil || response.timer != nil) {
             self.engineUnavailable = false
@@ -178,6 +230,7 @@ import UniformTypeIdentifiers
             self.applyTimer(timer.active)
           }
           if let workspace = response.ai_workspace, self.aiWorkspace != workspace { self.aiWorkspace = workspace }
+          if operation.command == "reset_timer" { self.timerResetGeneration += 1 }
           if operation.command == "confirm_import" { self.profileGeneration += 1 }
           if let summary = response.summary { self.summary = summary }
           self.updateMotion(after: operation.command, previous: previous, savedID: newSessionID)
@@ -189,6 +242,7 @@ import UniformTypeIdentifiers
           operation.then?()
           operation.result?(nil, response.extra?.ai_result)
         } else {
+          self.terminationFailed = true
           if operation.command == "tick" { self.engineUnavailable = true }
           if operation.command == "presence" { self.presence.end() }
           if operation.command == "start" {
@@ -236,7 +290,7 @@ import UniformTypeIdentifiers
   }
 
   private func tick() {
-    guard state != nil, !tickPending, error == nil else { return }
+    guard !terminating, state != nil, !tickPending, error == nil else { return }
     guard state?.active?.running == true || Date().timeIntervalSince(lastRefresh) >= 30 else {
       return
     }
@@ -246,7 +300,7 @@ import UniformTypeIdentifiers
     send("tick")
   }
   private func reportFocus() {
-    guard let active = state?.active, active.running,
+    guard !terminating, let active = state?.active, active.running,
       let quest = state?.quest(active.quest_id),
       let skill = state?.skills.first(where: { $0.id == quest.skill_id }),
       skill.restrictsFocus
@@ -262,31 +316,31 @@ import UniformTypeIdentifiers
     }
     send("focus", values)
   }
-  func prepareToTerminate(_ completion: @escaping () -> Void) {
+  func prepareToTerminate(_ completion: @escaping (Bool) -> Void) {
+    guard !terminating else { completion(false); return }
     terminating = true
-    timer?.invalidate()
-    // Save the latest coalesced draft before EOF; never keep termination waiting indefinitely.
-    let notes = pending.last { $0.command == "notes" }
+    terminationID = UUID()
+    let attempt = terminationID
+    terminationFailed = false
+    terminationCompletion = completion
     presence.end()
-    pending.removeAll()
     if let active = state?.active, active.isStrict {
       send("presence", ["id": active.id, "present": false, "observed_at_ms": UInt64(max(0, Date().timeIntervalSince1970 * 1000))])
     }
-    var finished = false
-    let finish = { [weak self] in
-      guard !finished else { return }
-      finished = true
-      self?.shutdown()
-      completion()
+    runNext()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+      guard let self, self.terminating, self.terminationID == attempt else { return }
+      // Leave accepted operations and their callbacks alive; explicitly cancel Quit.
+      self.finishTermination(false)
     }
-    if let notes {
-      send("notes", notes.values, then: finish)
-    } else if inFlight != nil {
-      send("tick", then: finish)
-    } else {
-      finish()
-    }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { finish() }
+  }
+  private func finishTermination(_ success: Bool) {
+    guard let completion = terminationCompletion else { return }
+    terminationCompletion = nil
+    terminating = false
+    if success { shutdown() }
+    else { error = L("Quit cancelled. Wait for accepted changes to finish, then try again.") }
+    completion(success)
   }
   func shutdown() {
     guard !stopped else { return }
@@ -481,6 +535,11 @@ import UniformTypeIdentifiers
         && state.sessions.contains { $0.quest_id == quest.id && $0.day == summary.today })
   }
   private func handleShortcut(_ event: NSEvent) -> Bool {
+    if event.keyCode == 53, sheet != nil, NSApp.keyWindow?.attachedSheet == nil,
+       event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+      sheet = nil
+      return true
+    }
     guard UserDefaults.standard.object(forKey: "shortcutsEnabled") as? Bool ?? true else {
       return false
     }
@@ -491,6 +550,14 @@ import UniformTypeIdentifiers
     case 19: navigate(.skills)
     case 20: navigate(.quests)
     case 21: navigate(.balance)
+    case 17:
+      guard !event.isARepeat, !busy, sheet == nil, !inputOverlayPresented else { return true }
+      switch page {
+      case .dashboard, .skills: sheet = .skill
+      case .quests: newQuest()
+      case .journal where journalTab == 0: sheet = .journal
+      default: return false
+      }
     case 45: newQuest()
     case 38: navigate(.journal)
     case 1:
@@ -502,5 +569,30 @@ import UniformTypeIdentifiers
     default: return false
     }
     return true
+  }
+}
+
+struct JournalDraftFile {
+  let url: URL
+  init?(directory: String?, profile: UUID?, entryID: String?) {
+    guard let directory, let profile else { return nil }
+    let name = entryID.flatMap(UUID.init(uuidString:))?.uuidString ?? "new"
+    url = URL(fileURLWithPath: directory).appendingPathComponent("journal-drafts", isDirectory: true)
+      .appendingPathComponent(profile.uuidString, isDirectory: true).appendingPathComponent(name + ".txt")
+  }
+  func load() throws -> String? {
+    do { return try String(contentsOf: url, encoding: .utf8) }
+    catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return nil }
+  }
+  func save(_ text: String) throws {
+    let directory = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try Data(text.utf8).write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  }
+  func clear(ifMatching text: String? = nil) throws {
+    guard FileManager.default.fileExists(atPath: url.path) else { return }
+    if let text, try load() != text { return }
+    try FileManager.default.removeItem(at: url)
   }
 }

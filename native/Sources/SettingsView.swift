@@ -128,11 +128,11 @@ struct GeneralSettings: View {
       SettingsGroup(title: "Profile") {
         HStack(alignment: .center, spacing: 16) {
           Button(action: pickPhoto) {
-            SettingsAvatar(encodedImage: draft.avatar)
+            SettingsAvatar(encodedImage: draft.avatar, name: draft.name)
           }
           .buttonStyle(.plain)
           .help("Change photo…")
-          .accessibilityLabel("Change photo…")
+          .accessibilityLabel("Change photo…").pointingHandCursor()
           .contextMenu {
             Button("Change photo…", action: pickPhoto)
             if draft.avatar != nil {
@@ -205,7 +205,7 @@ struct GeneralSettings: View {
               .accessibilityHidden(true)
           }
           .frame(minHeight: 24).contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).pointingHandCursor()
       }
       AISettingsSection()
     }
@@ -304,7 +304,7 @@ private struct PercentageControl: View {
       Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
         .frame(width: 26, height: 26).contentShape(RoundedRectangle(cornerRadius: 5))
     }
-    .buttonStyle(.borderless).foregroundStyle(AppStyle.accent)
+    .buttonStyle(.borderless).foregroundStyle(AppStyle.accent).pointingHandCursor()
     .disabled(disabled).accessibilityLabel(label).help(label)
   }
 }
@@ -330,10 +330,11 @@ struct SettingsGroup<Content: View>: View {
 
 private struct SettingsAvatar: View {
   let encodedImage: String?
+  var name: String
   @Environment(\.colorScheme) private var scheme
 
   var body: some View {
-    ProfileAvatar(encodedImage: encodedImage, size: 64, circular: true)
+    ProfileAvatar(encodedImage: encodedImage, name: name, size: 64, circular: true)
       .accessibilityHidden(true)
       .overlay(alignment: .bottomTrailing) {
         Image(systemName: "camera.fill")
@@ -357,6 +358,7 @@ struct ShortcutSettings: View {
     ("Skills", "⌘2", "point.3.connected.trianglepath.dotted"),
     ("Quests", "⌘3", "checklist"), ("Balance", "⌘4", "scale.3d"),
     ("New quest", "⌘N", "plus.circle"),
+    ("Create for current page", "⌘T", "plus"),
     ("Journal", "⌘J", "book.closed"), ("Search", "⌘F", "magnifyingglass"),
     ("Pause / resume", "⌘↩", "playpause"),
     ("Save form", "⌘S", "square.and.arrow.down"), ("Confirm", "↩", "checkmark.circle"),
@@ -430,7 +432,7 @@ struct DataSettings: View {
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.plain).pointingHandCursor()
   }
 }
 
@@ -444,7 +446,7 @@ struct RulesSettings: View {
         [
           "XP = 10 × minutes / 25 × difficulty × R",
           "XP credits up to 125% of the estimate. R decreases after 180 and 300 minutes of all practice in a day.",
-          "Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. A habit establishes a skill after 7 completed days.",
+          "Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. A habit establishes a skill after its planned number of completed days, with a minimum of 7 distinct days.",
           "Linked milestones share a 40 XP bonus. It is paid when every planned session is done, and never exceeds the practice XP earned on that milestone.",
           "A skill can count time only in the listed apps and sites or pause the timer in those places. An empty list lets the timer run anywhere. ASCEND always counts.",
         ])

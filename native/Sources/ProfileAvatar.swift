@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct ProfileAvatar: View {
   let encodedImage: String?
+  var name = ""
   var size: CGFloat = 72
   var circular = false
   private var image: NSImage? {
@@ -15,8 +16,8 @@ struct ProfileAvatar: View {
       if let image {
         Image(nsImage: image).resizable().scaledToFill()
       } else {
-        Image(systemName: "person.crop.circle.fill").resizable().scaledToFit()
-          .foregroundStyle(AppStyle.accent.gradient).padding(size * 0.16)
+        Text(name.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "?")
+          .font(.system(size: size * 0.44, weight: .semibold)).foregroundStyle(.primary)
       }
     }
     .frame(width: size, height: size)

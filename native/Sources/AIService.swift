@@ -22,6 +22,7 @@ import SwiftUI
   @Published private(set) var working = false
   @Published private(set) var applying = false
   @Published private(set) var loadingConversation = false
+  @Published private(set) var conversationLoadFailed = false
   @Published private(set) var models: [AIModel] = []
   @Published private(set) var selectedModel = ""
   @Published private(set) var reasoningEffort = "default"
@@ -59,9 +60,11 @@ import SwiftUI
   private var implicitCacheModels = Set<String>()
   private let transport: AITransport
   private let auth: ChatGPTAuth
-  private let files = AIConversationFiles()
+  private let files: AIConversationFiles
+  private let writeCredential: @Sendable (String, Data) throws -> Void
   private var apiKey: String?
   private weak var store: Store?
+  private var conversationWorkspace: AIWorkspace?
   private var conversationKey: String?
   private var dialogueMemory: String?
   private var applyAttempted = false
@@ -73,19 +76,29 @@ import SwiftUI
   private var inFlightPrompt: String?
   private var refresh: Task<ChatGPTCredentials, Error>?
 
-  init(readCredential: @escaping @Sendable (String) throws -> Data? = { try AIKeychain.read($0) }) {
-    let transport = AITransport()
+  init(transport: AITransport = AITransport(), files: AIConversationFiles = AIConversationFiles(),
+       initialProvider: Provider? = nil, contextSharing: Bool? = nil,
+       autoLoadModels: Bool = true,
+       writeCredential: @escaping @Sendable (String, Data) throws -> Void = { try AIKeychain.save($0, data: $1) },
+       readCredential: @escaping @Sendable (String) throws -> Data? = { try AIKeychain.read($0) }) {
+    let uiTesting = CommandLine.arguments.contains("--isolated-ui-test")
+    let credentialReader: @Sendable (String) throws -> Data? = { name in
+      if uiTesting { return nil }
+      return try readCredential(name)
+    }
+    self.files = files
+    self.writeCredential = writeCredential
     self.transport = transport
     auth = ChatGPTAuth(session: transport.session)
-    provider = Provider(rawValue: UserDefaults.standard.string(forKey: "ai.provider") ?? "") ?? .chatGPT
-    includeContext = UserDefaults.standard.bool(forKey: "ai.includeContext")
+    provider = initialProvider ?? Provider(rawValue: UserDefaults.standard.string(forKey: "ai.provider") ?? "") ?? .chatGPT
+    includeContext = contextSharing ?? UserDefaults.standard.bool(forKey: "ai.includeContext")
     fastLargeTrees = UserDefaults.standard.object(forKey: "ai.fastLargeTrees") as? Bool ?? true
     // Keychain may wait for an unlocked keychain or a user authorization prompt.
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let chat = Result {
-        try readCredential("chatgpt").map { try JSONDecoder().decode(ChatGPTCredentials.self, from: $0) }
+        try credentialReader("chatgpt").map { try JSONDecoder().decode(ChatGPTCredentials.self, from: $0) }
       }
-      let key = Result { try readCredential("api-key").flatMap { String(data: $0, encoding: .utf8) } }
+      let key = Result { try credentialReader("api-key").flatMap { String(data: $0, encoding: .utf8) } }
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         self.credentials = try? chat.get()
@@ -95,10 +108,10 @@ import SwiftUI
         if case .failure = chat { self.error = L("Cannot access Keychain.") }
         if case .failure = key { self.error = L("Cannot access Keychain.") }
         self.loadingCredentials = false
-        self.loadModels(force: true)
+        if autoLoadModels { self.loadModels(force: true) }
       }
     }
-    archiveLegacyConversation()
+    if !uiTesting { archiveLegacyConversation() }
   }
 
   private func account(for provider: Provider) -> String? {
@@ -164,11 +177,13 @@ import SwiftUI
     }
   }
 
-  private func restoreConversation(workspace: AIWorkspace? = nil) {
-    let next = (workspace ?? store?.aiWorkspace).flatMap { workspace in
-      connected ? account(for: provider).map { AIConversationFiles.key(profile: workspace.scope, provider: provider.rawValue, account: $0) } : nil
+  private func restoreConversation(workspace: AIWorkspace? = nil, retry: Bool = false) {
+    conversationWorkspace = workspace ?? store?.aiWorkspace
+    let next = conversationWorkspace.flatMap { workspace in
+      (provider == .chatGPT && credentials?.idToken.isEmpty != false ? nil : account(for: provider)).map { AIConversationFiles.key(profile: workspace.scope, provider: provider.rawValue, account: $0) }
     }
-    guard next != conversationKey else { return }
+    guard retry || next != conversationKey else { return }
+    conversationLoadFailed = false
     requestID = UUID()
     watchdog?.cancel(); watchdog = nil
     request?.cancel(); request = nil
@@ -185,7 +200,12 @@ import SwiftUI
     Task { [weak self] in
       guard let self else { return }
       do {
-        var saved = try await files.load(next)
+        var saved: AIConversation
+        do { saved = try await files.load(next) }
+        catch {
+          if requestID == epoch && conversationKey == next { conversationLoadFailed = true }
+          throw error
+        }
         guard requestID == epoch && conversationKey == next else { return }
         let recovered = saved.recoverInterruptedRequest()
         restoring = true
@@ -208,6 +228,8 @@ import SwiftUI
     }
   }
 
+  func retryConversation() { restoreConversation(workspace: conversationWorkspace, retry: true) }
+
   private var conversation: AIConversation {
     AIConversation(messages: messages, draft: draft, pending: pending, applyAttempted: applyAttempted, dialogueMemory: dialogueMemory)
   }
@@ -215,7 +237,7 @@ import SwiftUI
   private var queuedDraftWrite: DispatchWorkItem?
 
   private func saveConversation(draftOnly: Bool = false) {
-    guard !restoring, !loadingConversation, let key = conversationKey else { return }
+    guard !restoring, !loadingConversation, !conversationLoadFailed, let key = conversationKey else { return }
     queuedDraftWrite?.cancel()
     let write = files.save(conversation, key: key) { [weak self] success in
       guard !success else { return }
@@ -228,7 +250,7 @@ import SwiftUI
   }
 
   func clearConversation() {
-    guard !working, !applying, !loadingConversation else { return }
+    guard !working, !applying, !loadingConversation, !conversationLoadFailed else { return }
     restoring = true
     answerReveal = nil; lastUsage = nil; lastRequestSeconds = nil; activity = []; activityPhase = .preparing; activityStarted = nil; lastReasoningSummary = ""; streamProgress = AIStreamProgress(); messages = []; pending = nil; applyAttempted = false; draft = ""; error = nil; dialogueMemory = nil
     restoring = false
@@ -374,7 +396,7 @@ import SwiftUI
   }
 
   private func storeCredentials(_ value: ChatGPTCredentials) throws {
-    try AIKeychain.save("chatgpt", data: JSONEncoder().encode(value))
+    try writeCredential("chatgpt", JSONEncoder().encode(value))
     credentials = value
   }
 
@@ -406,7 +428,17 @@ import SwiftUI
     }
     refresh = flight
     defer { refresh = nil }
-    return try await flight.value.accessToken
+    do { return try await flight.value.accessToken }
+    catch {
+      if let failure = error as? ChatGPTOAuthError, failure.terminal,
+         credentials?.refreshToken == old.refreshToken, credentials?.clientID == old.clientID {
+        var registration = old
+        registration.accessToken = ""; registration.refreshToken = ""
+        try storeCredentials(registration)
+        resetModels()
+      }
+      throw error
+    }
   }
 
   private func fetchModels() async throws {
@@ -426,7 +458,7 @@ import SwiftUI
   @discardableResult
   func send(_ prompt: String, store: Store, detailQuestID: String? = nil) -> Bool {
     let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard connected, !connecting, !loadingConversation, !working, !applying, !clean.isEmpty,
+    guard connected, !connecting, !loadingConversation, !conversationLoadFailed, !working, !applying, !clean.isEmpty,
           !hasProposal, let workspace = store.aiWorkspace, conversationKey != nil else { return false }
     guard clean.utf8.count <= 16_000 else { error = L("AI request is too long."); return false }
 
@@ -589,7 +621,7 @@ import SwiftUI
         try ensureCurrent(id, workspace: workspace)
         // A classifier provides retrieval hints. A resolved same-field reply
         // has an explicit edit scope; mixed or open-ended requests keep the full tool.
-        let permissions: AIQuestPermissions? = share ? (sameFieldReference == nil ? .all : .update) : nil
+        let permissions = AIRequestPolicy.permissions(sharing: share, sameField: sameFieldReference != nil)
         let state = share ? store.state : nil
         let summary = share ? store.summary : nil
         let snapshotWorkspace = store.aiWorkspace
@@ -742,12 +774,6 @@ import SwiftUI
     return true
   }
 
-  private func answerLocally(_ intent: AIIntent, prompt: String, share: Bool, store: Store) -> Bool {
-    guard let reply = aiLocalReply(intent, sharing: share, state: store.state, summary: store.summary, prompt: prompt) else { return false }
-    answer(reply, localOnly: intent == .outOfScope || !share)
-    return true
-  }
-
   private func answerModelText(_ text: String, writeResponse: Bool = false, language: AppLanguage = .current) throws {
     let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !clean.isEmpty else { throw AIProblem("AI response ended unexpectedly.") }
@@ -876,6 +902,7 @@ import SwiftUI
     if let error = error as? AIProblem {
       return aiLocalized(language, error.message) + (error.diagnostic.map { " (" + $0 + ")" } ?? "")
     }
+    if let error = error as? ChatGPTOAuthError { return error.localizedDescription }
     if let error = error as? AIHTTPFailure { return error.localizedDescription }
     if let error = error as? URLError {
       return L(error.code == .timedOut ? "AI request timed out." : "Unable to connect to the AI provider.")

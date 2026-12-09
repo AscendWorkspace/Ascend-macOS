@@ -20,7 +20,8 @@ struct AIHTTPFailure: LocalizedError {
     if modelUnavailable { return L("The selected AI model is unavailable.") }
     if reasonRejected { return L("The AI model rejected the reasoning level.") }
     switch status {
-    case 401, 403: return L("AI access denied. Sign out and sign in again in Settings.")
+    case 401: return L("Reconnect ChatGPT in Settings. Your local conversation is preserved.")
+    case 403: return L("AI access denied. Check account permissions and availability.")
     case 429: return L("AI usage limit reached. Try again later.")
     case 500...599: return L("AI provider is temporarily unavailable.")
     default: return L("AI request failed.") + " (HTTP \(status))"

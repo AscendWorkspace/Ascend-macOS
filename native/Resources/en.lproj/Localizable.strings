@@ -904,3 +904,19 @@
 "AI access denied. Sign out and sign in again in Settings." = "AI access denied. Sign out and sign in again in Settings.";
 
 "Enable context in the AI chat options to propose quest changes." = "Enable context in the AI chat options to propose quest changes.";
+
+"Edit journal entry" = "Edit journal entry";
+"Delete journal entry?" = "Delete journal entry?";
+"Discard draft" = "Discard draft";
+"Create for current page" = "Create for current page";
+"Backup unavailable" = "Backup unavailable";
+"Quit cancelled. Wait for accepted changes to finish, then try again." = "Quit cancelled. Wait for accepted changes to finish, then try again.";
+"Incompatible local engine protocol." = "Incompatible local engine protocol.";
+"Reconnect ChatGPT" = "Reconnect ChatGPT";
+"Reconnect ChatGPT in Settings. Your local conversation is preserved." = "Reconnect ChatGPT in Settings. Your local conversation is preserved.";
+"AI access denied. Check account permissions and availability." = "AI access denied. Check account permissions and availability.";
+"A habit counts toward this skill after %d completed days." = "A habit counts toward this skill after %d completed days.";
+"Step %d of 3" = "Step %d of 3";
+"Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. A habit establishes a skill after its planned number of completed days, with a minimum of 7 distinct days." = "Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. A habit establishes a skill after its planned number of completed days, with a minimum of 7 distinct days.";
+
+"Enable ChatGPT plan usage" = "Enable ChatGPT plan usage";

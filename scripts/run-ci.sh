@@ -35,6 +35,7 @@ stability() {
     engine
     run ./scripts/build-icon.sh
     # run-stability.sh already includes bridge_smoke.py.
+    run python3 native/tests/bridge_deadline_tests.py
     run ./native/tests/run-stability.sh
 }
 case "${1:-all}" in

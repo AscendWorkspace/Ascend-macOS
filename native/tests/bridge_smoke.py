@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the real Rust IPC process used by the native macOS interface."""
 import json
+import os
+import selectors
+import time
 from pathlib import Path
 import subprocess
 import tempfile
@@ -9,27 +12,79 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class Engine:
-    def __init__(self, directory):
+    def __init__(self, directory, *, executable=None, timeout=30):
+        self.timeout = timeout
+        self.buffer = bytearray()
+        self.failed = False
         self.process = subprocess.Popen(
-            [str(ROOT / "target/release/ascend-engine"), "--data-dir", str(directory)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            executable or [str(ROOT / "target/release/ascend-engine"), "--data-dir", str(directory)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         )
+        os.set_blocking(self.process.stdin.fileno(), False)
+        os.set_blocking(self.process.stdout.fileno(), False)
+
+    def _ready(self, stream, event, deadline, command):
+        with selectors.DefaultSelector() as selector:
+            selector.register(stream, event)
+            if not selector.select(max(0, deadline - time.monotonic())):
+                raise TimeoutError(f"Engine deadline exceeded for {command!r}; buffered {len(self.buffer)} bytes")
 
     def send(self, command, **values):
-        self.process.stdin.write(json.dumps(dict(command=command, **values)) + "\n")
-        self.process.stdin.flush()
-        line = self.process.stdout.readline()
-        assert line, "Engine closed its output"
-        return json.loads(line)
+        deadline = time.monotonic() + self.timeout
+        try:
+            payload = memoryview((json.dumps(dict(command=command, **values)) + "\n").encode())
+            while payload:
+                self._ready(self.process.stdin, selectors.EVENT_WRITE, deadline, command)
+                try:
+                    count = os.write(self.process.stdin.fileno(), payload)
+                    payload = payload[count:]
+                except BlockingIOError:
+                    continue
+            while b"\n" not in self.buffer:
+                self._ready(self.process.stdout, selectors.EVENT_READ, deadline, command)
+                try:
+                    chunk = os.read(self.process.stdout.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    raise EOFError(f"Engine closed output during {command!r}; partial frame: {len(self.buffer)} bytes")
+                self.buffer.extend(chunk)
+                if len(self.buffer) > 128 * 1024 * 1024:
+                    raise ValueError(f"Engine frame exceeds 128 MiB for {command!r}")
+            line, _, remaining = self.buffer.partition(b"\n")
+            self.buffer = bytearray(remaining)
+            try:
+                return json.loads(line)
+            except (ValueError, UnicodeError) as error:
+                raise ValueError(f"Engine returned malformed JSON for {command!r}") from error
+        except BaseException:
+            self.failed = True
+            self._abort()
+            raise
 
     def ok(self, command, **values):
         response = self.send(command, **values)
         assert response["ok"], response
         return response
 
+    def _abort(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=2)
+
     def close(self):
-        self.process.stdin.close()
-        assert self.process.wait(timeout=10) == 0
+        try:
+            if not self.process.stdin.closed:
+                self.process.stdin.close()
+            if not self.failed:
+                assert self.process.wait(timeout=10) == 0
+        finally:
+            self._abort()
+            self.process.stdout.close()
 
 
 def main():

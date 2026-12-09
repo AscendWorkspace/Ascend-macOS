@@ -3,6 +3,18 @@ import SwiftUI
 
 extension Notification.Name { static let ascendSave = Notification.Name("dev.ascend.save") }
 
+// Views may remain mounted briefly during the dismissal transition. Bind their
+// keyboard actions to their own presentation, never to a subsequently opened form.
+private struct SheetPresentationKey: EnvironmentKey {
+  static let defaultValue: Int? = nil
+}
+extension EnvironmentValues {
+  var sheetPresentation: Int? {
+    get { self[SheetPresentationKey.self] }
+    set { self[SheetPresentationKey.self] = newValue }
+  }
+}
+
 struct SheetView: View {
   @Environment(\.locale) private var locale
   @EnvironmentObject var store: Store
@@ -21,8 +33,8 @@ struct SheetView: View {
       case .mastery(let id):
         TextEntryForm(
           title: "Verify mastery", label: "Outcome", command: "verify", id: id)
-      case .journal:
-        TextEntryForm(title: "Journal entry", label: "Text", command: "journal", id: nil)
+      case .journal: JournalEntryForm(entryID: nil, viewportHeight: viewportHeight)
+      case .editJournal(let id): JournalEntryForm(entryID: id, viewportHeight: viewportHeight)
       case .finish(let id, let quest, let seconds, let notes):
         FinishForm(id: id, quest: quest, seconds: seconds, notes: notes)
       case .plan: PlanForm()
@@ -46,6 +58,7 @@ struct SheetView: View {
 }
 
 struct SheetShell<Content: View>: View {
+  @Environment(\.sheetPresentation) private var presentation
   @Environment(\.colorScheme) private var scheme
   @Environment(\.locale) private var locale
   @EnvironmentObject var store: Store
@@ -70,9 +83,11 @@ struct SheetShell<Content: View>: View {
     }
     .frame(width: 530)
     .background { if scheme == .light { AppChrome.canvas(scheme: scheme) } }
-    .onExitCommand { store.sheet = nil }
+    .onExitCommand {
+      if presentation == store.sheetGeneration { store.sheet = nil }
+    }
     .onReceive(NotificationCenter.default.publisher(for: .ascendSave)) { _ in
-      if valid && !store.busy { save() }
+      if presentation == store.sheetGeneration && store.sheet != nil && valid && !store.busy { save() }
     }
   }
 }
@@ -176,7 +191,7 @@ struct QuestForm: View {
           Button(action: appendStep) {
             Label("Add a step", systemImage: "plus").modifier(WorkspaceActionLabel())
           }
-          .buttonStyle(DashboardOutlineButton())
+          .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
           .disabled(steps.count >= 24)
         }
         ForEach($steps) { $step in
@@ -251,7 +266,7 @@ struct QuestForm: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityValue(advanced ? Text("Expanded") : Text("Collapsed"))
+        .accessibilityValue(advanced ? Text("Expanded") : Text("Collapsed")).pointingHandCursor()
         if advanced {
           RowDivider()
           WorkspaceRow(title: "Difficulty", symbol: "gauge.with.dots.needle.67percent") {
@@ -384,7 +399,7 @@ struct QuestForm: View {
       .buttonStyle(DashboardOutlineButton())
       .accessibilityLabel("Depends on")
       .accessibilityValue(dependencyLabel)
-      .help(dependencyLabel)
+      .help(dependencyLabel).pointingHandCursor()
       .workspacePopover(isPresented: $dependencyPickerPresented) {
         let same = dependencyQuests(sameSkill: true)
         let other = dependencyQuests(sameSkill: false)
@@ -453,7 +468,7 @@ struct QuestDependenciesButton: View {
       } else {
         Text("Edit dependencies")
       }
-    }
+    }.pointingHandCursor()
   }
 
   var body: some View {
@@ -531,7 +546,7 @@ struct QuestStepsEditor: View {
             .frame(width: 32, height: 32)
         }
         .buttonStyle(DashboardOutlineButton())
-        .help("Add a step")
+        .help("Add a step").pointingHandCursor()
         .disabled(
           store.busy || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || steps.count >= 24)
@@ -572,7 +587,7 @@ private struct PlannedSessionInput: View {
           value = min(maximum, max(minimum, value - 1))
         } label: {
           Image(systemName: "minus").frame(width: 26, height: 26)
-        }.disabled(value <= minimum).accessibilityLabel("Fewer sessions")
+        }.pointingHandCursor().disabled(value <= minimum).accessibilityLabel("Fewer sessions")
         TextField(title, value: $value, format: .number.grouping(.never))
           .labelsHidden().textFieldStyle(.plain).multilineTextAlignment(.center)
           .font(.system(size: 13).monospacedDigit()).frame(width: 48)
@@ -580,7 +595,7 @@ private struct PlannedSessionInput: View {
           value = min(maximum, max(minimum, value + 1))
         } label: {
           Image(systemName: "plus").frame(width: 26, height: 26)
-        }.disabled(value >= maximum).accessibilityLabel("More sessions")
+        }.pointingHandCursor().disabled(value >= maximum).accessibilityLabel("More sessions")
       }
       .buttonStyle(.borderless).padding(3)
       .modifier(WorkspaceInputChrome())
@@ -719,7 +734,7 @@ struct SkillForm: View {
       .buttonStyle(DashboardOutlineButton())
       .accessibilityLabel("Prerequisites")
       .accessibilityValue(value)
-      .help(value)
+      .help(value).pointingHandCursor()
       .workspacePopover(isPresented: $dependencyPickerPresented) {
         WorkspaceSelectionPanel(
           title: "Prerequisites", emptyMessage: "No other skills yet", rowCount: candidates.count,
@@ -750,7 +765,7 @@ struct SkillForm: View {
     } label: {
       Label("Add", systemImage: "plus").modifier(WorkspaceActionLabel())
     }
-    .buttonStyle(DashboardOutlineButton())
+    .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
     .disabled((focusSection == .applications ? apps.count : sites.count) >= FocusList.limit)
     .workspacePopover(isPresented: $showSiteEditor) { siteEditor }
   }
@@ -1155,6 +1170,66 @@ struct TextEntryForm: View {
         HintButton(text: "Complete all quests to verify this skill.")
       }
       WorkspaceMultilineEditor(text: $text, label: L(label)).frame(minHeight: 180).accessibilityLabel(L(label))
+    }
+  }
+}
+
+struct JournalEntryForm: View {
+  @EnvironmentObject private var store: Store
+  let entryID: String?
+  let viewportHeight: CGFloat
+  @State private var text = ""
+  @State private var draftFile: JournalDraftFile?
+  @State private var draftError: String?
+  @State private var restored = false
+  private var valid: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+  var body: some View {
+    WorkspaceDialog(title: entryID == nil ? "Journal entry" : "Edit journal entry",
+      symbol: "square.and.pencil", valid: valid && draftFile != nil,
+      viewportHeight: viewportHeight, preferredBodyHeight: 350, save: save) {
+      WorkspaceMultilineEditor(text: $text, label: L("Text"), initiallyFocused: true)
+        .frame(minHeight: 250).modifier(WorkspaceInputChrome()).accessibilityLabel("Text")
+      if let draftError { Text(verbatim: draftError).font(.caption).foregroundStyle(.red) }
+      HStack(spacing: 8) {
+        Button { store.sheet = nil } label: {
+          Text("Cancel").modifier(WorkspaceActionLabel())
+        }.buttonStyle(DashboardOutlineButton()).pointingHandCursor()
+        Spacer(minLength: 8)
+        Button(role: .destructive) {
+          do { try draftFile?.clear(); restored = false; text = ""; store.sheet = nil }
+          catch { draftError = error.localizedDescription }
+        } label: {
+          Text("Discard draft").modifier(WorkspaceActionLabel())
+        }.buttonStyle(.borderless).pointingHandCursor().disabled(store.busy)
+        Button(action: save) {
+          Text("Save").modifier(WorkspaceActionLabel())
+        }.buttonStyle(DashboardOutlineButton()).pointingHandCursor().disabled(!valid || store.busy || draftFile == nil)
+      }
+    }
+    .onAppear {
+      guard !restored else { return }
+      draftFile = JournalDraftFile(directory: store.summary?.directory, profile: store.aiWorkspace?.scope, entryID: entryID)
+      do { text = try draftFile?.load() ?? entryID.flatMap { id in store.state?.journal.first { $0.id == id }?.text } ?? "" }
+      catch { draftError = error.localizedDescription; draftFile = nil }
+      restored = true
+    }
+    .onChange(of: text) { value in
+      guard restored else { return }
+      do { try draftFile?.save(value) } catch { draftError = error.localizedDescription }
+    }
+  }
+  private func save() {
+    guard valid, !store.busy, let file = draftFile else { return }
+    let savedText = text
+    do { try file.save(savedText) }
+    catch { draftError = error.localizedDescription; return }
+    let presentation = store.sheetGeneration
+    var values: [String: any Sendable] = ["text": savedText]
+    if let entryID { values["id"] = entryID }
+    store.send(entryID == nil ? "journal" : "update_journal", values) {
+      do { try file.clear(ifMatching: savedText) }
+      catch { store.error = error.localizedDescription }
+      if store.sheetGeneration == presentation { store.sheet = nil }
     }
   }
 }

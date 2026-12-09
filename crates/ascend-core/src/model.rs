@@ -43,7 +43,7 @@ pub struct Skill {
     pub domain: Domain,
     pub description: String,
     pub xp_milli: u64,
-    pub mastery: u8,
+    pub mastery: u32,
     pub evidence: Vec<String>,
     pub prerequisites: Vec<Id>,
     #[serde(flatten)]

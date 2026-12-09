@@ -89,6 +89,9 @@ import UserNotifications
     NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
       .receive(on: RunLoop.main).sink { [weak self] _ in self?.reconcile() }
       .store(in: &subscriptions)
+    store.$timerResetGeneration.dropFirst().sink { [weak self] _ in
+      self?.lastKey = ""
+    }.store(in: &subscriptions)
     refreshAuthorization()
   }
   private func update(state: GameState, summary: Summary) {

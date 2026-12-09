@@ -46,6 +46,16 @@ impl GameState {
         enabled: bool,
         today: NaiveDate,
     ) -> Result<NaiveDate> {
+        if self
+            .routine_versions
+            .last()
+            .is_some_and(|v| v.effective_from > today)
+        {
+            return Err(EngineError::Invalid(
+                "Дата раньше последней версии рутины. Восстановите дату перед редактированием"
+                    .into(),
+            ));
+        }
         let titles: Vec<_> = titles.into_iter().map(|v| v.trim().to_string()).collect();
         if titles.is_empty() {
             return self.clear_routine(today);
@@ -95,25 +105,6 @@ impl GameState {
         self.prune_checks(today);
         self.event("routine_updated", format!("Рутина обновлена с {today}"));
         Ok(today)
-    }
-    /// A list scheduled for a later day is the routine the person is editing now.
-    /// Bring it forward so today's checkboxes apply to those tasks. Earlier days stay put.
-    pub fn adopt_current_list(&mut self, today: NaiveDate) -> bool {
-        let Some(last) = self.routine_versions.last().cloned() else {
-            return false;
-        };
-        if last.effective_from <= today {
-            return false;
-        }
-        self.routine_versions
-            .retain(|version| version.effective_from < today);
-        self.routine_versions.push(RoutineVersion {
-            effective_from: today,
-            enabled: last.enabled,
-            items: last.items,
-        });
-        self.prune_checks(today);
-        true
     }
     fn prune_checks(&mut self, today: NaiveDate) {
         let Some(index) = self
@@ -347,28 +338,24 @@ mod tests {
         s.validate().unwrap();
     }
     #[test]
-    fn a_future_list_can_be_checked_today_and_resets_tomorrow() {
+    fn date_rollback_preserves_both_lists_and_checks() {
         let mut s = GameState::default();
         s.set_routine(vec!["Old".into()], true, day()).unwrap();
-        s.routine_versions.push(RoutineVersion {
-            effective_from: day() + Duration::days(1),
-            enabled: true,
-            items: vec![RoutineItem {
-                id: Id::new_v4(),
-                title: "New".into(),
-            }],
-        });
-        assert!(s.adopt_current_list(day()));
-        let id = s.routine_on(day()).unwrap().items[0].id;
-        assert_eq!(s.routine_on(day()).unwrap().items[0].title, "New");
-        s.set_routine_item(day(), day(), id, true).unwrap();
-        assert_eq!(s.routine_completed(day()), &[id]);
-        assert!(s.routine_completed(day() + Duration::days(1)).is_empty());
-        assert_eq!(
-            s.routine_on(day() + Duration::days(1)).unwrap().items[0].id,
-            id
+        let old = s.routine_on(day()).unwrap().items[0].id;
+        s.set_routine_item(day(), day(), old, true).unwrap();
+        let tomorrow = day() + Duration::days(1);
+        s.set_routine(vec!["New".into()], true, tomorrow).unwrap();
+        let new = s.routine_on(tomorrow).unwrap().items[0].id;
+        s.set_routine_item(tomorrow, tomorrow, new, true).unwrap();
+        let before = serde_json::to_value(&s).unwrap();
+        assert_eq!(s.routine_on(day()).unwrap().items[0].id, old);
+        assert_eq!(s.routine_completed(day()), &[old]);
+        assert_eq!(s.routine_completed(tomorrow), &[new]);
+        assert!(
+            s.set_routine(vec!["Rollback edit".into()], true, day())
+                .is_err()
         );
-        assert!(!s.adopt_current_list(day()));
+        assert_eq!(serde_json::to_value(&s).unwrap(), before);
         s.validate().unwrap();
     }
     #[test]

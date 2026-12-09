@@ -15,20 +15,34 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
 jobs:
+  msrv:
+    name: Rust MSRV 1.90
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup toolchain install 1.90.0 --profile minimal
+      - run: cargo +1.90.0 test --workspace --locked
+
   rust:
     name: Rust
-    runs-on: macos-latest
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-cache
       - run: ./scripts/run-ci.sh rust
 
   build:
     name: macOS build
-    runs-on: macos-latest
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/swift-cache
       - name: Install build tools
@@ -44,7 +58,7 @@ jobs:
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "CCACHE_DIR=$GITHUB_WORKSPACE/.local/ci-ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .local/ci-ccache
           key: whisper-ccache-v1-${{ runner.arch }}-${{ steps.whisper.outputs.key }}-${{ hashFiles('scripts/build-whisper.sh', 'scripts/patches/**') }}
@@ -54,7 +68,7 @@ jobs:
         run: if command -v ccache >/dev/null; then ccache --show-stats; fi
       - name: Archive macOS app
         run: tar -czf dist/ASCEND-macos.tar.gz -C dist ASCEND.app
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ASCEND-macos
           path: dist/ASCEND-macos.tar.gz
@@ -62,26 +76,29 @@ jobs:
 
   swift:
     name: Swift tests
-    runs-on: macos-latest
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/swift-cache
       - run: ./scripts/run-ci.sh swift
 
   integration:
     name: Integration tests
-    runs-on: macos-latest
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/swift-cache
       - run: ./scripts/run-ci.sh integration
 
   stability:
     name: Stability tests
-    runs-on: macos-latest
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/swift-cache
       - run: ./scripts/run-ci.sh stability
@@ -89,16 +106,19 @@ jobs:
   # Preserve the old required check name. A successful build alone is not enough.
   macos:
     name: macOS app
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     if: ${{ always() }}
-    needs: [build, swift, integration, stability]
+    needs: [rust, msrv, build, swift, integration, stability]
     steps:
       - name: Require all macOS checks
         env:
+          RUST: ${{ needs.rust.result }}
+          MSRV: ${{ needs.msrv.result }}
           BUILD: ${{ needs.build.result }}
           SWIFT: ${{ needs.swift.result }}
           INTEGRATION: ${{ needs.integration.result }}
           STABILITY: ${{ needs.stability.result }}
         run: |
           printf 'Build: %s\nSwift: %s\nIntegration: %s\nStability: %s\n' "$BUILD" "$SWIFT" "$INTEGRATION" "$STABILITY"
-          test "$BUILD" = success && test "$SWIFT" = success && test "$INTEGRATION" = success && test "$STABILITY" = success
+          test "$RUST" = success && test "$MSRV" = success && test "$BUILD" = success && test "$SWIFT" = success && test "$INTEGRATION" = success && test "$STABILITY" = success

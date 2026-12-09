@@ -24,7 +24,7 @@ for size in [16, 32, 128, 256, 512] {
         let bounds = NSRect(x: margin, y: margin, width: side, height: side)
         let radius = side * 185 / 824
         let shape = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
-        NSColor.black.setFill()
+        (logoURL.lastPathComponent.contains("black") ? NSColor.white : NSColor.black).setFill()
         shape.fill()
 
         // Render the source SVG directly, preserving its aspect ratio.

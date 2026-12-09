@@ -21,25 +21,25 @@ struct AISettingsSection: View {
               .font(.caption).foregroundStyle(.secondary)
           }
           Spacer()
-          if ai.connecting { ProgressView().controlSize(.small); Button("Cancel") { ai.cancelConnection() } }
+          if ai.connecting { ProgressView().controlSize(.small); Button("Cancel") { ai.cancelConnection() }.pointingHandCursor() }
           else if ai.connected {
             Button("Sign out", role: .destructive) { confirmSignOut = true }
-              .buttonStyle(.borderedProminent).tint(.red).disabled(ai.working || ai.applying)
+              .buttonStyle(.borderedProminent).tint(.red).pointingHandCursor().disabled(ai.working || ai.applying)
           } else {
-            Button("Continue with ChatGPT") { ai.signIn() }.disabled(ai.working || ai.applying)
+            Button(L(ai.credentials == nil ? "Continue with ChatGPT" : (ai.credentials?.accessToken.isEmpty == false ? "Enable ChatGPT plan usage" : "Reconnect ChatGPT"))) { ai.signIn() }.pointingHandCursor().disabled(ai.working || ai.applying)
             if ai.credentials != nil {
-              Button("Use another account") { ai.signIn(switchAccount: true) }.disabled(ai.working || ai.applying)
+              Button("Use another account") { ai.signIn(switchAccount: true) }.pointingHandCursor().disabled(ai.working || ai.applying)
             }
           }
         }
         Link("Manage ChatGPT usage", destination: URL(string: "https://chatgpt.com/#settings/Usage")!)
-          .font(.caption)
+          .font(.caption).pointingHandCursor()
       } else {
         HStack {
           SecureField("OpenAI API key", text: $key).textFieldStyle(.roundedBorder)
-          Button("Save") { ai.saveAPIKey(key); key = "" }
+          Button("Save") { ai.saveAPIKey(key); key = "" }.pointingHandCursor()
             .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ai.connecting || ai.working || ai.applying)
-          if ai.hasKey { Button("Remove", role: .destructive) { ai.removeAPIKey() }.disabled(ai.connecting || ai.working || ai.applying) }
+          if ai.hasKey { Button("Remove", role: .destructive) { ai.removeAPIKey() }.pointingHandCursor().disabled(ai.connecting || ai.working || ai.applying) }
         }
         Text(verbatim: L(ai.hasKey ? "Key saved in Keychain" : "API requests are billed separately."))
           .font(.caption).foregroundStyle(.secondary)
@@ -70,7 +70,9 @@ struct AIPromptPanel: View {
   @EnvironmentObject private var ai: AIService
   @EnvironmentObject private var store: Store
   @State private var focused = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityReduceMotion) private var systemReducedMotion
+  @AppStorage("motionEffects") private var motionPreference = MotionPreference.system
+  private var reduceMotion: Bool { !motionPreference.allowsAnimation(systemReduced: systemReducedMotion) }
   @Environment(\.colorScheme) private var scheme
   @Environment(\.locale) private var locale
   @State private var chatScroll = AIChatScrollController()
@@ -83,10 +85,14 @@ struct AIPromptPanel: View {
     let latestUserIndex = messages.lastIndex(where: { $0.role == "user" })
     let language = AppLanguage.resolved(String(locale.identifier.prefix(2)))
     VStack(alignment: .leading, spacing: 12) {
-      if !ai.connected {
+      if ai.conversationLoadFailed {
+        Text("Cannot restore AI conversation or operation status.").foregroundStyle(.secondary)
+        Button("Retry") { ai.retryConversation() }.pointingHandCursor()
+        Spacer(minLength: 0)
+      } else if !ai.connected {
         Spacer(minLength: 0)
         Text("Connect AI in Settings first.").foregroundStyle(.secondary)
-        Button("Open AI settings", action: onSettings)
+        Button("Open AI settings", action: onSettings).pointingHandCursor()
         Spacer(minLength: 0)
       } else {
         GeometryReader { viewport in
@@ -229,7 +235,7 @@ struct AIPromptPanel: View {
             ProgressView().controlSize(.small)
             Text("Verifying Whisper model…").font(.caption)
             Spacer()
-            Button("Cancel") { voice.stop() }.font(.caption)
+            Button("Cancel") { voice.stop() }.font(.caption).pointingHandCursor()
           }
         }
         if voice.downloading {
@@ -241,8 +247,8 @@ struct AIPromptPanel: View {
             }.font(.caption)
             ProgressView(value: voice.downloadProgress)
             HStack {
-              Button("Cancel") { voice.stop() }
-              Button("Use Apple dictation") { voice.useApple() }
+              Button("Cancel") { voice.stop() }.pointingHandCursor()
+              Button("Use Apple dictation") { voice.useApple() }.pointingHandCursor()
             }.font(.caption)
           }
         }
@@ -254,20 +260,20 @@ struct AIPromptPanel: View {
             ProgressView().controlSize(.small)
             Text("Transcribing…").font(.caption)
             Spacer()
-            Button("Cancel") { voice.stop() }.font(.caption)
+            Button("Cancel") { voice.stop() }.font(.caption).pointingHandCursor()
           }
         }
         if let error = voice.error {
           VStack(alignment: .leading, spacing: 5) {
             Text(verbatim: error).font(.caption).foregroundStyle(.red)
             if UserDefaults.standard.string(forKey: "ai.dictationEngine.v1") == "whisper" {
-              Button("Use Apple dictation") { voice.useApple() }.font(.caption)
+              Button("Use Apple dictation") { voice.useApple() }.font(.caption).pointingHandCursor()
             }
             if voice.systemDictationSuggested {
               Text("Enable dictation in System Settings → Keyboard → Dictation, then use the Dictation shortcut in the prompt field.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
               Button("Focus prompt for system dictation") { voice.clearError(); focused = true }
-                .buttonStyle(.plain).font(.caption).foregroundStyle(Color.accentColor)
+                .buttonStyle(.plain).font(.caption).foregroundStyle(Color.accentColor).pointingHandCursor()
             }
           }.frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -284,7 +290,7 @@ struct AIPromptPanel: View {
               .background(Color.primary.opacity(canSend || ai.working || voice.active ? 0.18 : 0.055), in: Circle())
               .contentShape(Rectangle())
           }
-          .buttonStyle(.plain).disabled(!composerEnabled)
+          .buttonStyle(.plain).pointingHandCursor().disabled(!composerEnabled)
           .accessibilityLabel(Text(verbatim: L(composerLabel)))
           .background {
             AISendOptionsTarget(enabled: visible && ai.connected) { setModelMenu(!choosingModel) }
@@ -444,10 +450,10 @@ struct AIPromptPanel: View {
       HStack(spacing: 10) {
         Spacer(minLength: 0)
         if ai.applying { ProgressView().controlSize(.small) }
-        Button("Reject changes") { ai.discardProposal() }.disabled(ai.applying || ai.loadingConversation)
+        Button("Reject changes") { ai.discardProposal() }.pointingHandCursor().disabled(ai.applying || ai.loadingConversation)
         Button("Allow changes") { ai.applyBatch(store: store) }
           .buttonStyle(.borderedProminent)
-          .tint(ai.batch?.deletes.isEmpty == false ? Color.red : Color.accentColor)
+          .tint(ai.batch?.deletes.isEmpty == false ? Color.red : Color.accentColor).pointingHandCursor()
           .disabled(ai.loadingConversation || ai.applying || ai.working || store.busy || !ai.includeContext)
       }
     }.padding(10).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
@@ -459,7 +465,7 @@ struct AIPromptPanel: View {
     VStack(alignment: .leading, spacing: 8) {
       Text("AI model").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
       if ai.models.isEmpty {
-        Button("Load models") { ai.loadModels() }.disabled(ai.connecting || ai.working || ai.applying)
+        Button("Load models") { ai.loadModels() }.pointingHandCursor().disabled(ai.connecting || ai.working || ai.applying)
       } else {
         ScrollViewReader { proxy in
           WorkspaceScrollView(.vertical) {
@@ -475,7 +481,7 @@ struct AIPromptPanel: View {
                   }.padding(.horizontal, 8).frame(height: 27)
                     .background(Color.primary.opacity(ai.selectedModel == model.id ? 0.09 : 0), in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(ai.working || ai.connecting || ai.applying)
+                }.buttonStyle(.plain).pointingHandCursor().disabled(ai.working || ai.connecting || ai.applying)
                   .id(model.id)
               }
             }
@@ -500,7 +506,7 @@ struct AIPromptPanel: View {
             Spacer(minLength: 4)
             if voice.selectedEngine == engine { Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)) }
           }.frame(height: 24).contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(voice.busy)
+        }.buttonStyle(.plain).pointingHandCursor().disabled(voice.busy)
       }
       Divider()
       Toggle("Include skills, quests and progress", isOn: $ai.includeContext)
@@ -513,7 +519,7 @@ struct AIPromptPanel: View {
       .shadow(color: .black.opacity(0.25), radius: 12, x: 0, y: 5)
   }
   private var hasPrompt: Bool { !ai.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-  private var canSend: Bool { ai.connected && !ai.loadingConversation && !ai.working && !ai.connecting && !ai.applying && !store.busy && !ai.hasProposal && !voice.busy && hasPrompt }
+  private var canSend: Bool { ai.connected && !ai.conversationLoadFailed && !ai.loadingConversation && !ai.working && !ai.connecting && !ai.applying && !store.busy && !ai.hasProposal && !voice.busy && hasPrompt }
   private var composerSymbol: String {
     if ai.working { return "xmark" }
     if voice.active { return "stop.fill" }
@@ -527,7 +533,7 @@ struct AIPromptPanel: View {
   private var composerEnabled: Bool {
     if ai.working || voice.active { return true }
     if hasPrompt { return canSend }
-    return ai.connected && !ai.loadingConversation && !ai.connecting && !ai.applying && !ai.hasProposal && !voice.busy
+    return ai.connected && !ai.conversationLoadFailed && !ai.loadingConversation && !ai.connecting && !ai.applying && !ai.hasProposal && !voice.busy
   }
   private func performComposerAction() {
     if ai.working { ai.cancelRequest() }
@@ -650,7 +656,9 @@ private struct AIChatMessageRow: View, Equatable {
 // no character-by-character state changes, re-parsing or scroll jumps.
 private struct AIAnswerReveal: ViewModifier {
   let started: Date?
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityReduceMotion) private var systemReducedMotion
+  @AppStorage("motionEffects") private var motionPreference = MotionPreference.system
+  private var reduceMotion: Bool { !motionPreference.allowsAnimation(systemReduced: systemReducedMotion) }
   @State private var progress: CGFloat = 0
   private let duration = 0.65
 
@@ -685,13 +693,13 @@ private struct AIReasoningPicker: View {
           Button {
             if let index = values.firstIndex(of: ai.reasoningEffort) { ai.chooseReasoning(values[(index + values.count - 1) % values.count]) }
           } label: { Image(systemName: "chevron.left").font(.system(size: 10, weight: .medium)).frame(width: 18, height: 28).contentShape(Rectangle()) }.buttonStyle(.plain)
-            .accessibilityLabel("Decrease reasoning effort")
+            .accessibilityLabel("Decrease reasoning effort").pointingHandCursor()
           Text(verbatim: label(ai.reasoningEffort)).font(.caption.weight(.medium)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(Text(verbatim: L("Reasoning effort") + ": " + label(ai.reasoningEffort)))
           Button {
             if let index = values.firstIndex(of: ai.reasoningEffort) { ai.chooseReasoning(values[(index + 1) % values.count]) }
           } label: { Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).frame(width: 18, height: 28).contentShape(Rectangle()) }.buttonStyle(.plain)
-            .accessibilityLabel("Increase reasoning effort")
+            .accessibilityLabel("Increase reasoning effort").pointingHandCursor()
         }.padding(.horizontal, 3).frame(height: 28)
           .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
           .help("Reasoning effort").disabled(ai.working || ai.connecting || ai.applying)
@@ -754,7 +762,9 @@ private struct AILiveQuestPreview: View {
 // Live labels follow real stages; model-provided summaries are optional.
 private struct AIAgentActivityView: View {
   @EnvironmentObject private var ai: AIService
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityReduceMotion) private var systemReducedMotion
+  @AppStorage("motionEffects") private var motionPreference = MotionPreference.system
+  private var reduceMotion: Bool { !motionPreference.allowsAnimation(systemReduced: systemReducedMotion) }
   @State private var expanded = false
   @State private var diagnosticsExpanded = false
   let language: AppLanguage
@@ -798,7 +808,7 @@ private struct AIAgentActivityView: View {
       }
       .buttonStyle(.plain)
       .accessibilityLabel(Text(verbatim: title))
-      .accessibilityValue(Text(verbatim: expanded ? (ru ? "Развёрнуто" : "Expanded") : (ru ? "Свёрнуто" : "Collapsed")))
+      .accessibilityValue(Text(verbatim: expanded ? (ru ? "Развёрнуто" : "Expanded") : (ru ? "Свёрнуто" : "Collapsed"))).pointingHandCursor()
       if expanded {
         VStack(alignment: .leading, spacing: 11) {
           if !ai.lastReasoningSummary.isEmpty {
@@ -868,13 +878,13 @@ struct AIDetailQuestButton: View {
         } icon: { Image(systemName: "sparkles") }
           .font(.system(size: 12))
       }
-      .buttonStyle(.bordered).disabled(store.busy || ai.applying || ai.loadingConversation)
+      .buttonStyle(.bordered).pointingHandCursor().disabled(store.busy || ai.applying || ai.loadingConversation)
       .sheet(isPresented: $showingChat) {
         VStack(spacing: 0) {
           HStack {
             Text("ASCEND AI").font(.headline)
             Spacer()
-            Button("Close") { showingChat = false }
+            Button("Close") { showingChat = false }.pointingHandCursor()
           }.padding(.horizontal, 22).padding(.top, 16)
           AIPromptPanel(visible: true, onSettings: {
             showingChat = false

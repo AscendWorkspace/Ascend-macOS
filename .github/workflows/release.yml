@@ -16,10 +16,14 @@ jobs:
   package:
     name: Package DMG and ZIP
     needs: checks
-    runs-on: macos-latest
+    environment: release
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ASCEND-macos
           path: dist
@@ -31,18 +35,80 @@ jobs:
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
           if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo "Expected a version tag such as v0.8.0-beta.1 or v1.0.0: $tag" >&2
+            echo "Expected a version tag such as v0.8.0-beta.2 or v1.0.0: $tag" >&2
             exit 1
           fi
           expected="${tag#v}"
           expected="${expected%%-*}"
+          product=$(/usr/libexec/PlistBuddy -c 'Print :ASCENDProductVersion' dist/ASCEND.app/Contents/Info.plist)
+          test "$product" = "${tag#v}"
           actual=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/ASCEND.app/Contents/Info.plist)
           if [[ "$actual" != "$expected" ]]; then
             echo "App version $actual does not match tag $tag (expected $expected)." >&2
             exit 1
           fi
+      - name: Select distribution mode
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            echo "ASCEND_RELEASE_MODE=beta" >> "$GITHUB_ENV"
+          else
+            echo "ASCEND_RELEASE_MODE=stable" >> "$GITHUB_ENV"
+          fi
+      - name: Prepare stable signing credentials
+        if: env.ASCEND_RELEASE_MODE == 'stable'
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY }}
+          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$CERTIFICATE" && test -n "$IDENTITY" && test -n "$APPLE_ID" && test -n "$TEAM_ID" && test -n "$NOTARY_PASSWORD"
+          keychain="$RUNNER_TEMP/ascend-release.keychain-db"
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/ascend-signing.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/ascend-signing.p12" -P "$CERTIFICATE_PASSWORD" -k "$keychain" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          xcrun notarytool store-credentials ASCEND-release --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$NOTARY_PASSWORD" --keychain "$keychain"
+          echo "ASCEND_CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "ASCEND_NOTARY_PROFILE=ASCEND-release" >> "$GITHUB_ENV"
+          echo "ASCEND_NOTARY_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+      - name: Sign verified stable artifact
+        if: env.ASCEND_RELEASE_MODE == 'stable'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/release-gate.sh stable
+          app=dist/ASCEND.app
+          for target in "$app/Contents/MacOS/whisper-cli" "$app/Contents/MacOS/ascend-engine" "$app/Contents/Helpers/ASCEND Notifications.app"; do
+            codesign --force --options runtime --timestamp --sign "$ASCEND_CODESIGN_IDENTITY" "$target"
+          done
+          codesign --force --options runtime --timestamp --sign "$ASCEND_CODESIGN_IDENTITY" --entitlements assets/ASCEND.entitlements "$app"
+          codesign --verify --deep --strict "$app"
       - run: ./scripts/package-release.sh
-      - uses: actions/upload-artifact@v4
+      - name: Preserve notarization diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ASCEND-notarization-diagnostics
+          path: dist/notarization-*.json
+          if-no-files-found: ignore
+      - name: Remove temporary signing material
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/ascend-signing.p12"
+          if [ -f "$RUNNER_TEMP/ascend-release.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/ascend-release.keychain-db"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ASCEND-release
           path: |
@@ -54,11 +120,12 @@ jobs:
   draft:
     name: Create draft GitHub Release
     needs: package
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ASCEND-release
           path: release
@@ -77,8 +144,10 @@ jobs:
             exit 1
           fi
           args=()
+          notes='Apple Silicon beta. Ad-hoc signed; not notarized by Apple.'
+          if [[ "$tag" != *-* ]]; then notes='Apple Silicon. Developer ID signed and notarized; tickets stapled and verified.'; fi
           if [[ "$tag" == *-* ]]; then args+=(--prerelease); fi
           gh release create "$tag" Ascend-macOS-arm64.dmg Ascend-macOS-arm64.zip SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft "${args[@]}" \
             --title "Ascend for macOS $tag" \
-            --notes 'Apple Silicon build. This automated build is ad-hoc signed and is not notarized by Apple. Review and edit the release notes before publishing.'
+            --notes "$notes"

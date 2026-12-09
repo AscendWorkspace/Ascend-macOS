@@ -129,7 +129,7 @@ struct NotificationSettings: View {
             Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(
               .secondary)
           }.contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).pointingHandCursor()
           .disabled(!enabled || !notifications.canDeliver || notifications.testing)
         RowDivider()
         Button {
@@ -141,7 +141,7 @@ struct NotificationSettings: View {
             Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(
               .secondary)
           }.contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).pointingHandCursor()
       }
     }
     .onAppear { notifications.refreshAuthorization() }
@@ -174,12 +174,12 @@ struct NotificationSettings: View {
         Button { notifications.refreshAuthorization(requestIfNeeded: true) } label: {
           Text("Allow…").modifier(WorkspaceActionLabel())
         }
-        .buttonStyle(DashboardOutlineButton()).disabled(notifications.requesting)
+        .buttonStyle(DashboardOutlineButton()).pointingHandCursor().disabled(notifications.requesting)
       } else {
         Button { notifications.openSystemSettings() } label: {
           Text("Open macOS Settings…").modifier(WorkspaceActionLabel())
         }
-        .buttonStyle(DashboardOutlineButton())
+        .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
       }
     }
   }

@@ -224,7 +224,13 @@ private let editVerbs: Set<String> = [
 private func editCommandWords(_ prompt: String) -> ArraySlice<String> {
   let courtesy: Set<String> = ["а", "давай", "теперь", "пожалуйста", "можешь", "можете", "ты", "вы",
                                "please", "now", "can", "could", "would", "you"]
-  let words = aiWords(prompt).filter { $0 != "please" && $0 != "пожалуйста" }
+  // Preserve the complete signed/decimal literal before value validation.
+  let raw = prompt.lowercased().replacingOccurrences(of: "ё", with: "е").replacingOccurrences(of: "−", with: "-")
+  let pattern = #"[+\-]*[0-9]+(?:[.,][0-9]+)*|[\p{L}\p{N}]+"#
+  let regex = try! NSRegularExpression(pattern: pattern)
+  let words = regex.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)).compactMap {
+    Range($0.range, in: raw).map { String(raw[$0]) }
+  }.filter { $0 != "please" && $0 != "пожалуйста" }
   return words.drop(while: courtesy.contains)
 }
 
@@ -731,6 +737,8 @@ func aiClassify(_ prompt: String, history: [AIMessage] = [], resolvedQuestRefere
 // answerable cases bypass semantic routing; a remote decision can correct the
 // operation inferred by the heuristic. Execution still requires a validated,
 // explicitly confirmed quest-only plan.
+#if ASCEND_LEGACY_ROUTING_TESTS
+// Historical router fixtures only. Not part of the shipped planner policy.
 func aiNeedsSemanticRouting(_ intent: AIIntent, prompt: String = "") -> Bool {
   if case .read = intent, aiHistoricalPlanQuestion(prompt) { return false }
   switch intent {
@@ -746,6 +754,8 @@ func aiNeedsSemanticRouting(_ intent: AIIntent, prompt: String = "") -> Bool {
   case .read, .write, .ambiguous: return true
   }
 }
+
+#endif
 
 // Only a directly requested creation of a quest can override a classifier's
 // erroneous informational label. Never grant update/delete from a fallback.
@@ -764,6 +774,8 @@ func aiExplicitCreateRequest(_ prompt: String, history: [AIMessage]) -> Bool {
 
 // Invalid classification cannot authorize a mutation. For a known information
 // request the main model may still answer, with no tool in its request.
+#if ASCEND_LEGACY_ROUTING_TESTS
+// Historical router fixtures only. Not part of the shipped planner policy.
 func aiRoutingFailureFallback(_ local: AIIntent) -> AIIntent? {
   switch local {
   case .read(.profile): return .read(.profile)
@@ -810,6 +822,8 @@ func aiResolveDecisionRoute(_ decision: AISemanticDecision, prompt: String, hist
   return route
 }
 
+#endif
+
 // A clear creation request with no plan must end in a real clarification,
 // not a misleading statement that the authorized tool cannot be used.
 func aiCreateResponseNeedsRepair(_ text: String, prompt: String, history: [AIMessage], permissions: AIQuestPermissions) -> Bool {
@@ -817,6 +831,8 @@ func aiCreateResponseNeedsRepair(_ text: String, prompt: String, history: [AIMes
     !text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
 }
 
+#if ASCEND_LEGACY_ROUTING_TESTS
+// Historical router fixtures only. Not part of the shipped planner policy.
 func aiResolveSemanticRoute(_ label: String, prompt: String, history: [AIMessage]) -> AIIntent {
   let local = aiClassify(prompt, history: history)
   if local == .outOfScope || local == .capabilities(.skillChanges) || aiHistoricalPlanQuestion(prompt) { return local }
@@ -981,6 +997,8 @@ struct AISemanticDecision: Decodable, Equatable, Sendable {
     return AIResolvedQuestScope(updateIDs: updateIDs, deleteIDs: deleteIDs)
   }
 }
+
+#endif
 
 struct AIResolvedQuestScope: Sendable {
   let updateIDs: Set<String>?

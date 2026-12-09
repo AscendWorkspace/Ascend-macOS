@@ -110,6 +110,40 @@ impl GameState {
                 "Навык квеста с сохранёнными сессиями менять нельзя",
             ));
         }
+        let old = &self.quests[index];
+        // Freeze economic identity of executed quests and their ancestors. Text and steps remain editable.
+        let mut executed: HashSet<Id> = self.sessions.iter().map(|s| s.quest_id).collect();
+        executed.extend(self.active.iter().map(|s| s.quest_id));
+        let mut paid_chain: HashSet<Id> = self
+            .quests
+            .iter()
+            .filter(|q| {
+                executed.contains(&q.id) && q.kind == QuestKind::Project && q.bonus_milli > 0
+            })
+            .map(|q| q.id)
+            .collect();
+        loop {
+            let parents: Vec<_> = self
+                .quests
+                .iter()
+                .filter(|q| paid_chain.contains(&q.id))
+                .flat_map(|q| q.dependencies.iter().copied())
+                .collect();
+            let count = paid_chain.len();
+            paid_chain.extend(parents);
+            if paid_chain.len() == count {
+                break;
+            }
+        }
+        let changes_reward = old.kind != next.kind || old.bonus_milli != next.bonus_milli;
+        if (executed.contains(&id) && changes_reward)
+            || (paid_chain.contains(&id)
+                && (changes_reward || old.dependencies != next.dependencies))
+        {
+            return Err(invalid(
+                "Тип, бонус и зависимости исполненного квеста менять нельзя",
+            ));
+        }
         self.planning_error(&next)?;
         let previous = self.quests[index].clone();
         self.quests[index] = next;
@@ -551,7 +585,10 @@ impl GameState {
         if s.evidence.contains(&evidence) {
             return Err(invalid("Этот результат уже подтверждён"));
         }
-        s.mastery = s.mastery.saturating_add(1);
+        s.mastery = s
+            .mastery
+            .checked_add(1)
+            .ok_or_else(|| invalid("Достигнут предел мастерства"))?;
         s.evidence.push(evidence.clone());
         let title = s.title.clone();
         self.event("mastery_verified", format!("{title}: {evidence}"));
@@ -680,6 +717,27 @@ impl GameState {
             self.skills[index] = previous;
             return Err(error);
         }
+        Ok(())
+    }
+    pub fn update_journal(&mut self, id: Id, text: String) -> Result<()> {
+        if text.trim().is_empty() {
+            return Err(invalid("Введите запись"));
+        }
+        let entry = self
+            .journal
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or(EngineError::Missing)?;
+        entry.text = text.trim().into();
+        Ok(())
+    }
+    pub fn remove_journal(&mut self, id: Id) -> Result<()> {
+        let index = self
+            .journal
+            .iter()
+            .position(|entry| entry.id == id)
+            .ok_or(EngineError::Missing)?;
+        self.journal.remove(index);
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {

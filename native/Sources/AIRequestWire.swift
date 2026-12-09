@@ -28,7 +28,9 @@ enum AIRequestWire {
       body["max_output_tokens"] = outputLimit
       if explicitCache { body["prompt_cache_options"] = ["mode": "explicit", "ttl": "30m"] }
     }
+    #if ASCEND_LEGACY_ROUTING_TESTS
     if routingSchema && !oauth && tool == nil { body["text"] = ["format": aiRoutingResponseFormat()] }
+    #endif
     var reasoningConfig: [String: String] = [:]
     if model.reasoningLevels.contains(reasoning) { reasoningConfig["effort"] = reasoning }
     if reasoningSummary && !model.reasoningLevels.isEmpty && reasoning != "none" { reasoningConfig["summary"] = "auto" }
@@ -100,5 +102,13 @@ enum AIRequestWire {
     }
     return ["type": "function", "name": "propose_quest_plan", "description": "Propose one quest-only transaction for user confirmation.",
             "strict": false, "parameters": object(properties, required: [])]
+  }
+}
+
+// Shipped policy: opt-in context exposes the quest planner plus preview/confirmation.
+// Retrieval classifications are hints, not a read-only or exact-target security promise.
+enum AIRequestPolicy {
+  static func permissions(sharing: Bool, sameField: Bool) -> AIQuestPermissions? {
+    sharing ? (sameField ? .update : .all) : nil
   }
 }

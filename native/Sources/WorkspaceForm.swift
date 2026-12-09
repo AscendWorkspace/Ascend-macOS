@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct WorkspaceDialog<Content: View>: View {
+  @Environment(\.sheetPresentation) private var presentation
   @Environment(\.colorScheme) private var scheme
   @Environment(\.locale) private var locale
   @EnvironmentObject private var store: Store
@@ -50,9 +51,11 @@ struct WorkspaceDialog<Content: View>: View {
     .fixedSize(horizontal: false, vertical: true)
     .background(AppChrome.canvas(scheme: scheme))
     .tint(Color(nsColor: AppStyle.accentColor(scheme: scheme)))
-    .onExitCommand { store.sheet = nil }
+    .onExitCommand {
+      if presentation == store.sheetGeneration { store.sheet = nil }
+    }
     .onReceive(NotificationCenter.default.publisher(for: .ascendSave)) { _ in
-      if valid && !store.busy { save() }
+      if presentation == store.sheetGeneration && store.sheet != nil && valid && !store.busy { save() }
     }
   }
 }
@@ -116,7 +119,7 @@ struct WorkspaceGlassAction: View {
       .buttonStyle(.borderless)
       .keyboardShortcut(shortcut)
       .help(title)
-      .accessibilityLabel(title)
+      .accessibilityLabel(title).pointingHandCursor()
     }
   }
 }
@@ -307,7 +310,7 @@ struct WorkspacePicker<Value: Hashable>: View {
   var body: some View {
     let value = selectedChoice?.title ?? fallback
     Button { presented = true } label: { WorkspaceMenuLabel(value: value) }
-      .buttonStyle(DashboardOutlineButton())
+      .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
       .disabled(choices.isEmpty)
       .accessibilityLabel(Text(title))
       .accessibilityValue(value)
@@ -413,7 +416,7 @@ private struct WorkspaceChoiceRow: View {
     .buttonStyle(.plain)
     .onHover { hover = $0 }
     .help(title)
-    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityAddTraits(selected ? .isSelected : []).pointingHandCursor()
   }
 }
 
@@ -436,7 +439,7 @@ struct WorkspaceRemoveButton: View {
     }
     .buttonStyle(DashboardOutlineButton())
     .accessibilityLabel(title)
-    .help(title)
+    .help(title).pointingHandCursor()
   }
 }
 
@@ -475,7 +478,7 @@ struct WorkspaceSelectionPanel<Rows: View>: View {
       if rowCount > 0 || !selectionIsEmpty {
         RowDivider()
         Button(action: clear) { Text("None").modifier(WorkspaceActionLabel()) }
-          .buttonStyle(DashboardOutlineButton()).disabled(selectionIsEmpty || busy)
+          .buttonStyle(DashboardOutlineButton()).pointingHandCursor().disabled(selectionIsEmpty || busy)
       }
     }
     .padding(16).frame(width: 360)
