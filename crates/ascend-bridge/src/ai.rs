@@ -381,6 +381,33 @@ impl AiPlan {
         }
         let session_quests: HashSet<_> =
             s.sessions.iter().map(|session| session.quest_id).collect();
+        // Partial projects may still change kind through the AI editor. Once a
+        // milestone has paid its bonus, its chain must retain that allocation.
+        let finished_quests: HashSet<_> = s
+            .sessions
+            .iter()
+            .filter(|session| session.completed_quest)
+            .map(|session| session.quest_id)
+            .collect();
+        let quests_by_id: HashMap<_, _> = s.quests.iter().map(|quest| (quest.id, quest)).collect();
+        let mut todo: Vec<_> = s
+            .quests
+            .iter()
+            .filter(|quest| {
+                quest.kind == QuestKind::Project
+                    && quest.bonus_milli > 0
+                    && finished_quests.contains(&quest.id)
+            })
+            .map(|quest| quest.id)
+            .collect();
+        let mut paid_chain = HashSet::new();
+        while let Some(id) = todo.pop() {
+            if paid_chain.insert(id)
+                && let Some(quest) = quests_by_id.get(&id)
+            {
+                todo.extend(quest.dependencies.iter().copied());
+            }
+        }
         for edit in updates {
             if let Some(status) = edit.status {
                 s.set_quest_status(edit.id, status)?;
@@ -406,6 +433,21 @@ impl AiPlan {
                 && edit.completed_step_indices.is_none()
             {
                 return Err(invalid("Empty quest edit"));
+            }
+            let dependencies = edit.dependencies.map(resolve).transpose()?;
+            let kind = edit.kind.unwrap_or(q.kind);
+            let bonus = edit.bonus_milli.unwrap_or(q.bonus_milli);
+            if (session_quests.contains(&q.id) && q.kind == QuestKind::Habit && kind != q.kind)
+                || (paid_chain.contains(&q.id)
+                    && (kind != q.kind
+                        || bonus != q.bonus_milli
+                        || dependencies
+                            .as_ref()
+                            .is_some_and(|deps| deps != &q.dependencies)))
+            {
+                return Err(invalid(
+                    "Keep the kind, bonus and dependencies of awarded quests",
+                ));
             }
             if let Some(x) = edit.title {
                 q.title = title(x)?;
@@ -439,8 +481,8 @@ impl AiPlan {
                 }
                 q.skill_id = skill_id;
             }
-            if let Some(x) = edit.dependencies {
-                q.dependencies = resolve(x)?;
+            if let Some(dependencies) = dependencies {
+                q.dependencies = dependencies;
             }
             if let Some(kind) = edit.kind {
                 q.kind = kind;

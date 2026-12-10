@@ -38,6 +38,23 @@ struct PromptOverflow: Equatable {
   }
 }
 
+/// Scene storage can outlive an imported profile. Use the same bounded page for
+/// the visible slice and the navigation controls when the history becomes shorter.
+struct AnalyticsHistoryPage {
+  let index: Int
+  let indices: Range<Int>
+  var canGoOlder: Bool { indices.lowerBound > 0 }
+  var canGoNewer: Bool { index > 0 }
+
+  init(dayCount: Int, period: Int, requested: Int) {
+    let count = max(0, dayCount)
+    let span = max(1, period)
+    index = count == 0 ? 0 : min(max(0, requested), (count - 1) / span)
+    let end = count - index * span
+    indices = max(0, end - span)..<end
+  }
+}
+
 /// Shared, testable placement rules. The launcher occupies a fixed 68pt hit area
 /// while the dashboard keeps its actual anchor and the original timer layout.
 struct WorkspaceOrbPlacement {

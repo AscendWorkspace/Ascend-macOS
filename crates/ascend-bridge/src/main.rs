@@ -28,6 +28,10 @@ enum Command {
         observed_at_ms: u64,
     },
     Focus {
+        #[serde(default)]
+        id: Option<Id>,
+        #[serde(default)]
+        observed_at_ms: Option<u64>,
         bundle_id: String,
         #[serde(default)]
         host: Option<String>,
@@ -232,6 +236,7 @@ struct PresenceLease {
 #[derive(Clone, Copy)]
 struct FocusLease {
     id: Id,
+    observed_at_ms: u64,
     from: Instant,
     until: Instant,
     allowed: bool,
@@ -794,11 +799,27 @@ impl Engine {
                 self.last = Instant::now();
             }
             Command::Focus {
+                id,
+                observed_at_ms,
                 bundle_id,
                 host,
                 site_unavailable,
             } => {
                 self.advance()?;
+                let wall = unix_millis();
+                // Legacy callers have no timestamp. Tagged observations must remain
+                // bound to their session and cannot extend a cached browser result.
+                let observed_at_ms = observed_at_ms.unwrap_or(wall);
+                let age = wall.saturating_sub(observed_at_ms);
+                let fresh = observed_at_ms <= wall.saturating_add(100) && age < 2500;
+                let matches_session = self
+                    .state
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| id.is_none_or(|id| id == active.id));
+                let ordered = self
+                    .focus
+                    .is_none_or(|lease| observed_at_ms >= lease.observed_at_ms);
                 let decision = self
                     .state
                     .active
@@ -816,29 +837,42 @@ impl Engine {
                         )
                     });
                 let now = Instant::now();
-                if let Some((id, allowed)) = decision {
-                    if allowed {
-                        let from = self
+                if fresh && matches_session && ordered {
+                    if let Some((id, allowed)) = decision {
+                        let until = now + Duration::from_millis(2500 - age);
+                        let until = self
                             .focus
-                            .filter(|lease| lease.id == id && lease.allowed && lease.until >= now)
-                            .map(|lease| lease.from)
-                            .unwrap_or(now);
-                        self.focus = Some(FocusLease {
-                            id,
-                            from,
-                            until: now + Duration::from_millis(2500),
-                            allowed: true,
-                        });
+                            .filter(|lease| {
+                                lease.id == id && lease.observed_at_ms == observed_at_ms
+                            })
+                            .map_or(until, |lease| lease.until.min(until));
+                        if allowed {
+                            let from = self
+                                .focus
+                                .filter(|lease| {
+                                    lease.id == id && lease.allowed && lease.until >= now
+                                })
+                                .map(|lease| lease.from)
+                                .unwrap_or(now);
+                            self.focus = Some(FocusLease {
+                                id,
+                                observed_at_ms,
+                                from,
+                                until,
+                                allowed: true,
+                            });
+                        } else {
+                            self.focus = Some(FocusLease {
+                                id,
+                                observed_at_ms,
+                                from: now,
+                                until,
+                                allowed: false,
+                            });
+                        }
                     } else {
-                        self.focus = Some(FocusLease {
-                            id,
-                            from: now,
-                            until: now,
-                            allowed: false,
-                        });
+                        self.focus = None;
                     }
-                } else {
-                    self.focus = None;
                 }
                 let confirmed = self.state.active.as_ref().is_some_and(|active| {
                     !self.state.restricts_focus(active.quest_id)
@@ -1006,6 +1040,8 @@ impl Engine {
                 self.repo.replace(&mut self.state, imported)?;
                 self.presence = None;
                 self.focus = None;
+                self.fraction = Duration::ZERO;
+                self.last = Instant::now();
             }
             Command::CancelImport => {
                 self.pending = None;
@@ -1396,6 +1432,78 @@ mod tests {
         engine.run(Command::CancelImport).unwrap();
         assert!(engine.pending.is_none());
         assert!(engine.run(Command::ConfirmImport).is_err());
+        drop(engine);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn ai_edits_cannot_release_paid_project_or_habit_budgets() {
+        let directory = std::env::temp_dir().join(format!("ascend-ai-economics-{}", Id::new_v4()));
+        let mut engine = Engine::open(directory.clone()).unwrap();
+        let cmd = |value| serde_json::from_value::<Command>(value).unwrap();
+        engine
+            .run(cmd(
+                json!({"command":"create_skill","title":"Study","domain":"Mind",
+                "prerequisites":[]}),
+            ))
+            .unwrap();
+        let skill = engine.state.skills[0].id;
+        engine
+            .run(cmd(
+                json!({"command":"create_quest","title":"Paid milestone","outcome":"",
+                "skill_id":skill,"kind":"Project","priority":2,"minutes":100,
+                "planned_sessions":1,"difficulty":1,"bonus":40,"dependencies":[]}),
+            ))
+            .unwrap();
+        let project = engine.state.quests[0].id;
+        engine
+            .run(cmd(
+                json!({"command":"complete","id":Id::new_v4(),"quest_id":project,
+                "seconds":6000,"result":"Paid practice","finish":true}),
+            ))
+            .unwrap();
+        assert_eq!(engine.state.sessions[0].reward_milli, 80_000);
+        engine
+            .run(cmd(
+                json!({"command":"create_quest","title":"Next milestone","outcome":"",
+                "skill_id":skill,"kind":"Project","priority":2,"minutes":100,
+                "planned_sessions":1,"difficulty":1,"bonus":0,"dependencies":[project]}),
+            ))
+            .unwrap();
+        let child = engine.state.quests[1].id;
+        let (scope, revision) = engine.repo.ai_workspace();
+        let before = serde_json::to_value(&engine.state).unwrap();
+        let plan = json!({"command":"apply_ai_quest_plan","scope":scope,"revision":revision,
+            "operation_id":Id::new_v4(),"plan":{"creates":[],"updates":[
+                {"id":child,"title":"Changed before failure","bonus_milli":40000},
+                {"id":project,"bonus_milli":0}],"deletes":[],"archives":[]}});
+        assert!(engine.run(cmd(plan)).is_err());
+        assert_eq!(serde_json::to_value(&engine.state).unwrap(), before);
+        assert_eq!(engine.repo.ai_workspace(), (scope, revision));
+
+        engine
+            .run(cmd(
+                json!({"command":"create_quest","title":"Habit","outcome":"",
+                "skill_id":skill,"kind":"Habit","priority":2,"minutes":25,
+                "planned_sessions":7,"difficulty":1,"bonus":0,"dependencies":[]}),
+            ))
+            .unwrap();
+        let habit = engine.state.quests[2].id;
+        engine
+            .run(cmd(
+                json!({"command":"complete","id":Id::new_v4(),"quest_id":habit,
+                "seconds":1500,"result":"Daily action","finish":true}),
+            ))
+            .unwrap();
+        assert_eq!(engine.state.sessions[1].reward_milli, 1000);
+        let (scope, revision) = engine.repo.ai_workspace();
+        let before = serde_json::to_value(&engine.state).unwrap();
+        let plan = json!({"command":"apply_ai_quest_plan","scope":scope,"revision":revision,
+            "operation_id":Id::new_v4(),"plan":{"creates":[],"updates":[
+                {"id":habit,"kind":"Daily"}],"deletes":[],"archives":[]}});
+        assert!(engine.run(cmd(plan)).is_err());
+        assert_eq!(serde_json::to_value(&engine.state).unwrap(), before);
+        assert_eq!(engine.repo.ai_workspace(), (scope, revision));
         drop(engine);
         std::fs::remove_dir_all(directory).unwrap();
     }

@@ -65,6 +65,9 @@ import UniformTypeIdentifiers
   @Published var inputOverlayPresented = false
   private(set) var sheetGeneration = 0
   @Published var sheet: Sheet? { didSet { sheetGeneration &+= 1 } }
+  func dismissSheet(ifGeneration generation: Int) {
+    if sheetGeneration == generation { sheet = nil }
+  }
   @Published var error: String?
   @Published private(set) var backupWarning: String?
   @Published var preview: ImportPreview?
@@ -95,8 +98,8 @@ import UniformTypeIdentifiers
     presence.onPresence = { [weak self] id, present, time in
       self?.send("presence", ["id": id, "present": present, "observed_at_ms": time])
     }
-    focusReporter.onReport = { [weak self] bundle, host in
-      self?.sendFocus(bundle, host)
+    focusReporter.onReport = { [weak self] report in
+      self?.sendFocus(report)
     }
     focusReporter.onActivate = { [weak self] in self?.reportFocus() }
     if let suppliedEngine {
@@ -304,12 +307,14 @@ import UniformTypeIdentifiers
       let quest = state?.quest(active.quest_id),
       let skill = state?.skills.first(where: { $0.id == quest.skill_id }),
       skill.restrictsFocus
-    else { return }
-    focusReporter.sample(readSite: !skill.focusSites.isEmpty, skipSiteFor: skill.focusApps)
+    else { focusReporter.invalidate(); return }
+    focusReporter.sample(sessionID: active.id, readSite: !skill.focusSites.isEmpty, skipSiteFor: skill.focusApps)
   }
-  private func sendFocus(_ bundle: String, _ site: FocusSiteObservation) {
-    var values: [String: any Sendable] = ["bundle_id": bundle]
-    switch site {
+  private func sendFocus(_ report: FocusReport) {
+    guard let active = state?.active, active.id == report.sessionID, active.running else { return }
+    var values: [String: any Sendable] = ["id": report.sessionID,
+      "bundle_id": report.bundleID, "observed_at_ms": report.observedAtMS]
+    switch report.site {
     case .observed(let host?): values["host"] = host
     case .observed(nil): break
     case .unavailable: values["site_unavailable"] = true
@@ -323,6 +328,7 @@ import UniformTypeIdentifiers
     let attempt = terminationID
     terminationFailed = false
     terminationCompletion = completion
+    focusReporter.invalidate()
     presence.end()
     if let active = state?.active, active.isStrict {
       send("presence", ["id": active.id, "present": false, "observed_at_ms": UInt64(max(0, Date().timeIntervalSince1970 * 1000))])
@@ -354,11 +360,18 @@ import UniformTypeIdentifiers
     timer = nil
     if let monitor { NSEvent.removeMonitor(monitor) }
     monitor = nil
+    let abandoned = pending
+    let activeOperation = inFlight
     pending.removeAll()
     inFlight = nil
     tickPending = false
     busy = false
     engine?.shutdown()
+    // Resume async callers exactly once even when their engine callback arrives
+    // after shutdown (and is discarded by runNext's stopped guard).
+    let failure = L("The local engine is unavailable.")
+    activeOperation?.result?(failure, nil)
+    for operation in abandoned { operation.result?(failure, nil) }
   }
   isolated deinit {
     timer?.invalidate()
@@ -378,7 +391,10 @@ import UniformTypeIdentifiers
     if useCamera {
       guard presence.commitPreparation() else { return }
     } else { presence.end() }
-    send("start", ["id": id, "strict": useCamera]) { [weak self] in self?.sheet = nil }
+    let presentation = sheetGeneration
+    send("start", ["id": id, "strict": useCamera]) { [weak self] in
+      self?.dismissSheet(ifGeneration: presentation)
+    }
   }
   func cancelImport() {
     preview = nil

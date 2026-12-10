@@ -154,7 +154,16 @@ private struct OIDCTokens: Decodable {
 
 @MainActor final class ChatGPTAuth {
   private let session: URLSession
-  init(session: URLSession) { self.session = session }
+  init(session: URLSession) {
+    // OAuth responses are small, finite resources. They must not inherit the
+    // streaming transport's twenty-minute resource timeout when quit drains a
+    // token rotation. Copying preserves injected URLProtocol test fixtures.
+    let configuration = session.configuration
+    configuration.timeoutIntervalForRequest = min(configuration.timeoutIntervalForRequest, 30)
+    configuration.timeoutIntervalForResource = min(configuration.timeoutIntervalForResource, 30)
+    self.session = URLSession(configuration: configuration, delegate: AINoRedirect(), delegateQueue: nil)
+  }
+  isolated deinit { session.invalidateAndCancel() }
   private func random() throws -> String {
     var bytes = [UInt8](repeating: 0, count: 32)
     guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
@@ -169,6 +178,8 @@ private struct OIDCTokens: Decodable {
     return id
   }
   private func checkedData(_ request: URLRequest) async throws -> Data {
+    var request = request
+    request.timeoutInterval = min(request.timeoutInterval, session.configuration.timeoutIntervalForRequest)
     let (bytes, response) = try await session.bytes(for: request)
     defer { bytes.task.cancel() }
     guard let http = response as? HTTPURLResponse else { throw AIProblem("Invalid authorization response.") }

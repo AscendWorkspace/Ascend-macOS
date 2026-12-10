@@ -430,6 +430,7 @@ struct QuestForm: View {
     }
   }
   private func save() {
+    let presentation = store.sheetGeneration
     let formatter = DateFormatter()
     formatter.calendar = Calendar(identifier: .gregorian)
     formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -445,7 +446,7 @@ struct QuestForm: View {
       deadline: hasDeadline ? formatter.string(from: deadline) : nil,
       dependencies: dependencies.sorted(), steps: payload,
       preservedBonus: originalBonus.flatMap { Int($0 / 1000) == bonus ? $0 : nil }
-    ) { store.sheet = nil }
+    ) { store.dismissSheet(ifGeneration: presentation) }
   }
 }
 
@@ -637,6 +638,7 @@ struct SkillForm: View {
       valid: !title.trimmingCharacters(in: .whitespaces).isEmpty,
       viewportHeight: viewportHeight,
       save: {
+        let presentation = store.sheetGeneration
         var prerequisites = dependencies.sorted()
         if let skillID { prerequisites.removeAll { $0 == skillID } }
         let storedTitle = editing.flatMap { title == $0.displayTitle ? $0.title : nil } ?? title
@@ -648,7 +650,9 @@ struct SkillForm: View {
           focusMode == .exceptListed ? "excluded_sites" : "allowed_sites": sites,
         ]
         if let skillID { values["id"] = skillID }
-        store.send(skillID == nil ? "create_skill" : "update_skill", values) { store.sheet = nil }
+        store.send(skillID == nil ? "create_skill" : "update_skill", values) {
+          store.dismissSheet(ifGeneration: presentation)
+        }
       }
     ) {
       WorkspaceFormSection {
@@ -837,10 +841,11 @@ struct TargetForm: View {
     SheetShell(
       title: "Weekly goal", valid: !skill.isEmpty && value > 0 && weight > 0 && weight <= 10, height: 280,
       save: {
+        let presentation = store.sheetGeneration
         store.send(
           "target",
           ["skill_id": skill, "target": value, "weight": weight, "unit": unit, "next_week": next]
-        ) { store.sheet = nil }
+        ) { store.dismissSheet(ifGeneration: presentation) }
       }
     ) {
       Picker("Skill", selection: $skill) {
@@ -898,13 +903,14 @@ struct FinishForm: View {
       valid: !manualBlocked && minutes > 0 && minutes <= 1440
         && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, height: strict || manualBlocked ? 330 : 280,
       save: {
+        let presentation = store.sheetGeneration
         store.send(
           "complete",
           [
             "id": id, "quest_id": quest, "seconds": strict ? (store.state?.active?.elapsed_seconds ?? seconds) : Int((minutes * 60).rounded()), "result": result,
             "finish": finish && (store.state?.quest(quest)?.kind == "Habit" || canCloseQuest),
           ]
-        ) { store.sheet = nil }
+        ) { store.dismissSheet(ifGeneration: presentation) }
       }
     ) {
       HStack(spacing: 6) {
@@ -958,7 +964,10 @@ struct PlanForm: View {
       title: "Today's plan", actionTitle: "Accept plan",
       valid: !selected.isEmpty && selected.count <= 3, height: 340,
       save: {
-        store.send("plan", ["ids": Array(selected)]) { store.sheet = nil }
+        let presentation = store.sheetGeneration
+        store.send("plan", ["ids": Array(selected)]) {
+          store.dismissSheet(ifGeneration: presentation)
+        }
       }
     ) {
       ForEach(
@@ -996,7 +1005,10 @@ struct ExcuseForm: View {
       title: id == nil ? "Rest day" : "Reschedule",
       valid: !reason.trimmingCharacters(in: .whitespaces).isEmpty, height: 150,
       save: {
-        store.send("excuse", ["id": id as (any Sendable)? ?? NSNull(), "reason": reason]) { store.sheet = nil }
+        let presentation = store.sheetGeneration
+        store.send("excuse", ["id": id as (any Sendable)? ?? NSNull(), "reason": reason]) {
+          store.dismissSheet(ifGeneration: presentation)
+        }
       }
     ) { TextField("Reason", text: $reason, axis: .vertical).lineLimit(2...4) }
   }
@@ -1052,13 +1064,14 @@ struct CheckInForm: View {
       title: "Check-in", subtitle: store.summary.map { dateText($0.today) },
       symbol: "sun.horizon", viewportHeight: viewportHeight, preferredBodyHeight: 376,
       save: {
+        let presentation = store.sheetGeneration
         store.send(
           "checkin",
           [
             "energy": Int(energy), "fatigue": Int(fatigue), "focus": Int(focus), "minutes": minutes,
             "unwell": unwell,
           ]
-        ) { store.sheet = nil }
+        ) { store.dismissSheet(ifGeneration: presentation) }
       }
     ) {
       WorkspaceFormSection {
@@ -1160,9 +1173,10 @@ struct TextEntryForm: View {
           } ?? false)),
       height: 260,
       save: {
+        let presentation = store.sheetGeneration
         var values: [String: any Sendable] = command == "verify" ? ["evidence": text] : ["text": text]
         if let id { values["id"] = id }
-        store.send(command, values) { store.sheet = nil }
+        store.send(command, values) { store.dismissSheet(ifGeneration: presentation) }
       }
     ) {
       if let id { Text(store.state?.skill(id) ?? "").font(.headline) }
@@ -1229,7 +1243,7 @@ struct JournalEntryForm: View {
     store.send(entryID == nil ? "journal" : "update_journal", values) {
       do { try file.clear(ifMatching: savedText) }
       catch { store.error = error.localizedDescription }
-      if store.sheetGeneration == presentation { store.sheet = nil }
+      store.dismissSheet(ifGeneration: presentation)
     }
   }
 }

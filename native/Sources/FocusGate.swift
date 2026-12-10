@@ -68,6 +68,13 @@ enum FocusSiteObservation: Equatable, Sendable {
   case unavailable
 }
 
+struct FocusReport: Sendable {
+  let sessionID: String
+  let bundleID: String
+  let site: FocusSiteObservation
+  let observedAtMS: UInt64
+}
+
 enum FocusBrowser {
   private static let applications: [String: (name: String, safari: Bool)] = [
     "com.apple.Safari": ("Safari", true),
@@ -156,13 +163,23 @@ enum FocusBrowser {
 }
 
 @MainActor final class FocusReporter {
-  var onReport: ((String, FocusSiteObservation) -> Void)?
+  var onReport: ((FocusReport) -> Void)?
   var onActivate: (() -> Void)?
+  private struct Scope: Equatable {
+    let sessionID: String
+    let readSite: Bool
+    let listedApps: [String]
+  }
+  private var scope: Scope?
   private var observer: NSObjectProtocol?
   private var bundle = ""
   private var siteObservation = FocusSiteObservation.unavailable
   private var siteObservedAt: TimeInterval?
+  private var siteObservedAtMS: UInt64?
+  private var readStartedAt: TimeInterval?
+  private var readStartedAtMS: UInt64?
   private let now: () -> TimeInterval
+  private let wallTimeMS: () -> UInt64
   private let currentBundle: () -> String
   private let readHost: @MainActor (String, @escaping @MainActor @Sendable (FocusSiteObservation) -> Void) -> Void
   private var reading = false
@@ -170,9 +187,11 @@ enum FocusBrowser {
   init(
     currentBundle: @escaping () -> String = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "" },
     now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+    wallTimeMS: @escaping () -> UInt64 = { UInt64(max(0, Date().timeIntervalSince1970 * 1000)) },
     readHost: @escaping @MainActor (String, @escaping @MainActor @Sendable (FocusSiteObservation) -> Void) -> Void = FocusBrowser.read
   ) {
     self.now = now
+    self.wallTimeMS = wallTimeMS
     self.currentBundle = currentBundle
     self.readHost = readHost
   }
@@ -190,45 +209,70 @@ enum FocusBrowser {
     }
   }
   func stop() {
-    generation += 1
-    reading = false
-    siteObservation = .unavailable
-    siteObservedAt = nil
+    invalidate()
     if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     observer = nil
   }
-  func sample(readSite: Bool, skipSiteFor listedApps: [String] = []) {
+  func invalidate() {
+    generation += 1
+    reading = false
+    scope = nil
+    siteObservation = .unavailable
+    siteObservedAt = nil
+    siteObservedAtMS = nil
+    readStartedAt = nil
+    readStartedAtMS = nil
+  }
+  func sample(sessionID: String, readSite: Bool, skipSiteFor listedApps: [String] = []) {
     let current = currentBundle()
     let now = self.now()
-    if current != bundle {
+    let observedAtMS = wallTimeMS()
+    let nextScope = Scope(sessionID: sessionID, readSite: readSite, listedApps: listedApps)
+    if scope != nextScope || current != bundle {
+      // A late browser reply must not cross a session, pause, rules, or app change.
+      invalidate()
+      scope = nextScope
       bundle = current
-      siteObservation = .unavailable
-      siteObservedAt = nil
     }
     guard readSite, !listedApps.contains(current), FocusBrowser.knows(current) else {
-      onReport?(current, .observed(nil))
+      onReport?(FocusReport(sessionID: sessionID, bundleID: current, site: .observed(nil), observedAtMS: observedAtMS))
       return
     }
     if siteObservedAt.map({ now - $0 >= 2 }) ?? true { siteObservation = .unavailable }
-    onReport?(current, siteObservation)
+    // Repeated samples while a browser read is pending describe the same
+    // unknown observation. A newer timestamp would incorrectly supersede that
+    // read's eventual (still fresh) success in the engine's ordering check.
+    let pendingTime = reading && readStartedAt.map({ now - $0 < 2 }) == true
+      ? readStartedAtMS : nil
+    onReport?(FocusReport(sessionID: sessionID, bundleID: current, site: siteObservation,
+      observedAtMS: siteObservation == .unavailable ? (pendingTime ?? observedAtMS) : (siteObservedAtMS ?? observedAtMS)))
     guard !reading else { return }
     reading = true
+    readStartedAt = now
+    readStartedAtMS = observedAtMS
     generation += 1
     let token = generation
     readHost(current) { [weak self] found in
       guard let self, self.generation == token else { return }
       self.reading = false
+      self.readStartedAt = nil
+      self.readStartedAtMS = nil
       guard self.bundle == current, self.currentBundle() == current else { return }
       self.siteObservation = self.now() - now < 2 ? found : .unavailable
       self.siteObservedAt = self.siteObservation == .unavailable ? nil : now
-      self.onReport?(current, self.siteObservation)
+      self.siteObservedAtMS = self.siteObservation == .unavailable ? nil : observedAtMS
+      self.onReport?(FocusReport(sessionID: sessionID, bundleID: current, site: self.siteObservation,
+        observedAtMS: self.siteObservation == .unavailable ? self.wallTimeMS() : observedAtMS))
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 9) { [weak self] in
       guard let self, self.generation == token else { return }
       self.reading = false
+      self.readStartedAt = nil
+      self.readStartedAtMS = nil
       self.generation += 1
       self.siteObservation = .unavailable
       self.siteObservedAt = nil
+      self.siteObservedAtMS = nil
     }
   }
   isolated deinit {

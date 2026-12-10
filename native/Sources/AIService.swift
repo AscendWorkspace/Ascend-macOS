@@ -62,6 +62,8 @@ import SwiftUI
   private let auth: ChatGPTAuth
   private let files: AIConversationFiles
   private let writeCredential: @Sendable (String, Data) throws -> Void
+  private let removeCredential: @Sendable (String) throws -> Void
+  private let credentialQueue = DispatchQueue(label: "ascend.ai.credentials", qos: .userInitiated)
   private var apiKey: String?
   private weak var store: Store?
   private var conversationWorkspace: AIWorkspace?
@@ -75,11 +77,13 @@ import SwiftUI
   private var requestID = UUID()
   private var inFlightPrompt: String?
   private var refresh: Task<ChatGPTCredentials, Error>?
+  private var terminating = false
 
   init(transport: AITransport = AITransport(), files: AIConversationFiles = AIConversationFiles(),
        initialProvider: Provider? = nil, contextSharing: Bool? = nil,
        autoLoadModels: Bool = true,
        writeCredential: @escaping @Sendable (String, Data) throws -> Void = { try AIKeychain.save($0, data: $1) },
+       removeCredential: @escaping @Sendable (String) throws -> Void = { try AIKeychain.remove($0) },
        readCredential: @escaping @Sendable (String) throws -> Data? = { try AIKeychain.read($0) }) {
     let uiTesting = CommandLine.arguments.contains("--isolated-ui-test")
     let credentialReader: @Sendable (String) throws -> Data? = { name in
@@ -88,6 +92,7 @@ import SwiftUI
     }
     self.files = files
     self.writeCredential = writeCredential
+    self.removeCredential = removeCredential
     self.transport = transport
     auth = ChatGPTAuth(session: transport.session)
     provider = initialProvider ?? Provider(rawValue: UserDefaults.standard.string(forKey: "ai.provider") ?? "") ?? .chatGPT
@@ -274,7 +279,7 @@ import SwiftUI
 
   func applyBatch(store: Store) {
     guard let plan = pending, let key = conversationKey, !loadingConversation,
-          !applying, !working, includeContext, !store.busy else { return }
+          !terminating, !applying, !working, includeContext, !store.busy else { return }
     applying = true; error = nil
     recordActivity("User confirmed the plan; preparing SQLite transaction", "Пользователь подтвердил план; подготовка транзакции SQLite", phase: .applying)
     Task {
@@ -340,21 +345,25 @@ import SwiftUI
     let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !value.isEmpty, value.utf8.count <= 4096,
           value.utf8.allSatisfy({ (33...126).contains($0) }) else { error = L("Invalid API key."); return }
-    do {
-      try AIKeychain.save("api-key", data: Data(value.utf8))
-      apiKey = value; hasKey = true
-      resetModels(); restoreConversation(); loadModels()
-    } catch { self.error = Self.display(error) }
+    startConnection {
+      let write = self.writeCredential
+      try await self.changeCredential { try write("api-key", Data(value.utf8)) }
+      self.apiKey = value; self.hasKey = true
+      self.resetModels(); self.restoreConversation()
+      try Task.checkCancellation()
+      if self.connected { try await self.fetchModels() }
+    }
   }
 
   func removeAPIKey() {
     guard !loadingCredentials, !working, !connecting, !applying else { return }
-    do {
-      try AIKeychain.remove("api-key")
-      removeAccountConversation(for: .apiKey)
-      apiKey = nil; hasKey = false
-      resetModels(); restoreConversation()
-    } catch { self.error = Self.display(error) }
+    startConnection {
+      let remove = self.removeCredential
+      try await self.changeCredential { try remove("api-key") }
+      self.removeAccountConversation(for: .apiKey)
+      self.apiKey = nil; self.hasKey = false
+      self.resetModels(); self.restoreConversation()
+    }
   }
 
   private func removeAccountConversation(for provider: Provider) {
@@ -370,7 +379,12 @@ import SwiftUI
     startConnection {
       let value = try await self.auth.signIn(previous: switchAccount ? nil : self.credentials)
       try Task.checkCancellation()
-      try self.storeCredentials(value)
+      // Keep any previously rotated refresh token durable until the new
+      // authorization is ready; a cancelled login must preserve the old account.
+      let refresh = self.refresh
+      _ = try? await refresh?.value
+      try Task.checkCancellation()
+      try await self.storeCredentials(value)
       self.resetModels(); self.restoreConversation()
       try await self.fetchModels()
     }
@@ -379,24 +393,41 @@ import SwiftUI
   func cancelConnection() { operation?.cancel() }
 
   func signOut() {
-    guard !loadingCredentials, !connecting, !working, !applying, let old = credentials, old.authorized else { return }
-    do {
+    guard !loadingCredentials, !connecting, !working, !applying, credentials?.authorized == true else { return }
+    startConnection {
+      // A cancelled chat may still own a token refresh. Let the whole refresh
+      // finish and persist before clearing it. Cancelling it could discard a
+      // rotated token if this sign-out is then cancelled before its own write.
+      let refresh = self.refresh
+      _ = try? await refresh?.value
+      try Task.checkCancellation()
+      guard let old = self.credentials else { return }
       var signedOut = old
       signedOut.email = ""; signedOut.accessToken = ""; signedOut.refreshToken = ""; signedOut.idToken = ""
       signedOut.scope = ""; signedOut.expires = .distantPast
-      try storeCredentials(signedOut)
-      refresh?.cancel(); refresh = nil
-      removeAccountConversation(for: .chatGPT)
-      resetModels(); restoreConversation()
-      startConnection {
-        do { try await self.auth.revoke(old) }
-        catch { throw AIProblem("Signed out locally. Revoke ASCEND in ChatGPT settings if needed.") }
-      }
-    } catch { self.error = Self.display(error) }
+      try await self.storeCredentials(signedOut)
+      self.refresh = nil
+      self.removeAccountConversation(for: .chatGPT)
+      self.resetModels(); self.restoreConversation()
+      do { try await self.auth.revoke(old) }
+      catch { throw AIProblem("Signed out locally. Revoke ASCEND in ChatGPT settings if needed.") }
+    }
   }
 
-  private func storeCredentials(_ value: ChatGPTCredentials) throws {
-    try writeCredential("chatgpt", JSONEncoder().encode(value))
+  private func changeCredential(_ action: @escaping @Sendable () throws -> Void) async throws {
+    // Security.framework writes/deletes may wait for Keychain authorization.
+    // Once queued, finish the operation and reflect its actual result even if
+    // the network operation is cancelled while waiting for the synchronous API.
+    try Task.checkCancellation()
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      credentialQueue.async { continuation.resume(with: Result { try action() }) }
+    }
+  }
+
+  private func storeCredentials(_ value: ChatGPTCredentials) async throws {
+    let data = try JSONEncoder().encode(value)
+    let write = writeCredential
+    try await changeCredential { try write("chatgpt", data) }
     credentials = value
   }
 
@@ -406,39 +437,44 @@ import SwiftUI
   }
 
   private func startConnection(_ action: @escaping @MainActor () async throws -> Void) {
+    guard !terminating else { return }
     connecting = true; error = nil
     operation = Task {
       defer { connecting = false; operation = nil }
-      do { try await action() }
+      do { try Task.checkCancellation(); try await action() }
       catch { if !Task.isCancelled { self.error = Self.display(error) } }
     }
   }
 
   private func token(rejected: String? = nil) async throws -> String {
+    try Task.checkCancellation()
     if provider == .apiKey, let apiKey { return apiKey }
     guard provider == .chatGPT, let old = credentials, old.authorized else { throw AIProblem("Connect AI in Settings first.") }
     if old.accessToken != rejected && old.expires.timeIntervalSinceNow >= 90 { return old.accessToken }
     if let refresh { return try await refresh.value.accessToken }
     let flight = Task {
-      let next = try await auth.refresh(old)
-      try Task.checkCancellation()
-      guard credentials?.refreshToken == old.refreshToken, credentials?.clientID == old.clientID else { throw CancellationError() }
-      try storeCredentials(next)
-      return next
+      do {
+        let next = try await auth.refresh(old)
+        try Task.checkCancellation()
+        guard credentials?.refreshToken == old.refreshToken, credentials?.clientID == old.clientID else { throw CancellationError() }
+        try await storeCredentials(next)
+        return next
+      } catch {
+        // Account transitions await this entire flight, including a terminal
+        // failure's Keychain update. No late failure may restore signed-out data.
+        if !Task.isCancelled, let failure = error as? ChatGPTOAuthError, failure.terminal,
+           credentials?.refreshToken == old.refreshToken, credentials?.clientID == old.clientID {
+          var registration = old
+          registration.accessToken = ""; registration.refreshToken = ""
+          try await storeCredentials(registration)
+          if provider == .chatGPT { resetModels() }
+        }
+        throw error
+      }
     }
     refresh = flight
     defer { refresh = nil }
-    do { return try await flight.value.accessToken }
-    catch {
-      if let failure = error as? ChatGPTOAuthError, failure.terminal,
-         credentials?.refreshToken == old.refreshToken, credentials?.clientID == old.clientID {
-        var registration = old
-        registration.accessToken = ""; registration.refreshToken = ""
-        try storeCredentials(registration)
-        resetModels()
-      }
-      throw error
-    }
+    return try await flight.value.accessToken
   }
 
   private func fetchModels() async throws {
@@ -458,7 +494,7 @@ import SwiftUI
   @discardableResult
   func send(_ prompt: String, store: Store, detailQuestID: String? = nil) -> Bool {
     let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard connected, !connecting, !loadingConversation, !conversationLoadFailed, !working, !applying, !clean.isEmpty,
+    guard !terminating, connected, !connecting, !loadingConversation, !conversationLoadFailed, !working, !applying, !clean.isEmpty,
           !hasProposal, let workspace = store.aiWorkspace, conversationKey != nil else { return false }
     guard clean.utf8.count <= 16_000 else { error = L("AI request is too long."); return false }
 
@@ -881,6 +917,15 @@ import SwiftUI
 
   func prepareToTerminate() async {
     cancelRequest()
+    terminating = true
+    let connection = operation, tokenRefresh = refresh
+    connection?.cancel()
+    // Refresh is an independent task: once the server rotates a token, its
+    // completed response must reach Keychain even when the caller is cancelled.
+    // Await account reconciliation as well as the queue's write: sign-out and
+    // API-key removal may enqueue conversation cleanup after Keychain returns.
+    _ = await connection?.value
+    _ = try? await tokenRefresh?.value
     await files.flush()
   }
 

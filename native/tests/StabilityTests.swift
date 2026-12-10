@@ -190,7 +190,145 @@ private final class WeakReference<T: AnyObject> {
     await service.prepareToTerminate()
   }
 
+  @MainActor private static func credentialWriteTests(directory: URL) async throws {
+    mark("delayed Keychain writes and deletion")
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [RecoveryURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let credentials = ChatGPTCredentials(clientID: "oaiapp_write_test", subject: "write-test", email: "",
+      accessToken: "test-access", refreshToken: "test-refresh", idToken: "test-identity",
+      expires: Date().addingTimeInterval(3600), scope: "chatgpt.tokens.use.direct")
+    let data = try JSONEncoder().encode(credentials)
+    let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+    defer { release.signal() }
+    let ai = AIService(transport: AITransport(session: session),
+      files: AIConversationFiles(directory: directory.appendingPathComponent("sign-out")),
+      initialProvider: .chatGPT, autoLoadModels: false,
+      writeCredential: { name, bytes in
+        require(!Thread.isMainThread, "Keychain writes must not block drawing")
+        require(name == "chatgpt", "Wrong credential changed during sign-out")
+        let value = try JSONDecoder().decode(ChatGPTCredentials.self, from: bytes)
+        require(value.accessToken.isEmpty && value.refreshToken.isEmpty && value.idToken.isEmpty,
+          "Sign-out did not clear the stored secrets")
+        entered.signal()
+        require(release.wait(timeout: .now() + 5) == .success, "Main actor could not release Keychain write")
+      }, readCredential: { $0 == "chatgpt" ? data : nil })
+    // A zero-timeout semaphore probe never waits for a signal. Keep the
+    // synchronous probe separate from the suspending polling loop.
+    func tryAcquire(_ signal: DispatchSemaphore) -> Bool {
+      signal.wait(timeout: .now()) == .success
+    }
+    func waitEntered(_ signal: DispatchSemaphore) async throws {
+      for _ in 0..<500 {
+        if tryAcquire(signal) { return }
+        try await Task.sleep(nanoseconds: 5_000_000)
+      }
+      fail("Credential operation did not start")
+    }
+    for _ in 0..<500 where ai.loadingCredentials { try await Task.sleep(nanoseconds: 5_000_000) }
+    ai.signOut()
+    try await waitEntered(entered)
+    require(ai.connecting && ai.connected, "Account changed before its Keychain write completed")
+    ai.selectProvider(.apiKey)
+    require(ai.provider == .chatGPT, "Provider changed during credential mutation")
+    ai.cancelConnection()
+    release.signal()
+    for _ in 0..<500 where ai.connecting { try await Task.sleep(nanoseconds: 5_000_000) }
+    require(!ai.connecting && !ai.connected && ai.credentials?.subject == credentials.subject,
+      "Cancellation left memory inconsistent with the completed sign-out write")
+
+    let writeEntered = DispatchSemaphore(value: 0), allowWrite = DispatchSemaphore(value: 0)
+    let removeEntered = DispatchSemaphore(value: 0), allowRemove = DispatchSemaphore(value: 0)
+    defer { allowWrite.signal(); allowRemove.signal() }
+    let key = AIService(transport: AITransport(session: session),
+      files: AIConversationFiles(directory: directory.appendingPathComponent("api-key")),
+      initialProvider: .apiKey, autoLoadModels: false,
+      writeCredential: { name, bytes in
+        require(!Thread.isMainThread && name == "api-key" && bytes == Data("isolated-test-key".utf8),
+          "API-key save bypassed asynchronous injected storage")
+        writeEntered.signal()
+        require(allowWrite.wait(timeout: .now() + 5) == .success, "Main actor blocked on API-key save")
+      }, removeCredential: { name in
+        require(!Thread.isMainThread && name == "api-key", "API-key deletion blocked the main thread")
+        removeEntered.signal()
+        require(allowRemove.wait(timeout: .now() + 5) == .success, "Main actor blocked on API-key deletion")
+      }, readCredential: { _ in nil })
+    for _ in 0..<500 where key.loadingCredentials { try await Task.sleep(nanoseconds: 5_000_000) }
+    key.saveAPIKey("isolated-test-key")
+    try await waitEntered(writeEntered)
+    require(key.connecting && !key.hasKey, "API key appeared before persistence succeeded")
+    key.cancelConnection()
+    allowWrite.signal()
+    for _ in 0..<500 where key.connecting { try await Task.sleep(nanoseconds: 5_000_000) }
+    require(!key.connecting && key.hasKey, "Completed API-key write was lost after cancellation")
+    key.removeAPIKey()
+    try await waitEntered(removeEntered)
+    require(key.connecting && key.hasKey, "API key disappeared before deletion succeeded")
+    allowRemove.signal()
+    for _ in 0..<500 where key.connecting { try await Task.sleep(nanoseconds: 5_000_000) }
+    require(!key.connecting && !key.hasKey, "Successful Keychain deletion left the API key active")
+    let quitEntered = DispatchSemaphore(value: 0), allowQuitWrite = DispatchSemaphore(value: 0)
+    let didTerminate = DispatchSemaphore(value: 0)
+    defer { allowQuitWrite.signal() }
+    let quitting = AIService(transport: AITransport(session: session),
+      files: AIConversationFiles(directory: directory.appendingPathComponent("quit")),
+      initialProvider: .apiKey, autoLoadModels: false,
+      writeCredential: { _, _ in
+        require(!Thread.isMainThread, "Quit test writer blocked the main thread")
+        quitEntered.signal()
+        require(allowQuitWrite.wait(timeout: .now() + 5) == .success, "Quit blocked credential completion")
+      }, readCredential: { _ in nil })
+    for _ in 0..<500 where quitting.loadingCredentials { try await Task.sleep(nanoseconds: 5_000_000) }
+    quitting.saveAPIKey("isolated-test-key")
+    try await waitEntered(quitEntered)
+    let termination = Task { @MainActor in
+      await quitting.prepareToTerminate()
+      didTerminate.signal()
+    }
+    try await Task.sleep(nanoseconds: 20_000_000)
+    require(!tryAcquire(didTerminate), "Quit exited before an accepted credential write")
+    allowQuitWrite.signal()
+    await termination.value
+    require(quitting.hasKey && !quitting.connecting, "Quit did not reconcile the completed credential write")
+    quitting.saveAPIKey("another-isolated-key")
+    require(!quitting.connecting, "AI accepted new credential work after termination preparation")
+
+    let refreshConfig = URLSessionConfiguration.ephemeral
+    refreshConfig.protocolClasses = [DelayedRefreshURLProtocol.self]
+    let refreshSession = URLSession(configuration: refreshConfig)
+    defer { refreshSession.invalidateAndCancel(); DelayedRefreshURLProtocol.release.signal() }
+    var expired = credentials
+    expired.expires = .distantPast
+    let expiredData = try JSONEncoder().encode(expired)
+    let rotated = AIService(transport: AITransport(session: refreshSession),
+      files: AIConversationFiles(directory: directory.appendingPathComponent("rotation")),
+      initialProvider: .chatGPT, autoLoadModels: false,
+      writeCredential: { name, bytes in
+        require(!Thread.isMainThread && name == "chatgpt", "Rotation bypassed background credential storage")
+        let value = try JSONDecoder().decode(ChatGPTCredentials.self, from: bytes)
+        require(value.refreshToken == "rotated-refresh", "Quit discarded the server's rotated token")
+      }, readCredential: { $0 == "chatgpt" ? expiredData : nil })
+    for _ in 0..<500 where rotated.loadingCredentials { try await Task.sleep(nanoseconds: 5_000_000) }
+    rotated.loadModels(force: true)
+    try await waitEntered(DelayedRefreshURLProtocol.entered)
+    let rotationDrained = DispatchSemaphore(value: 0)
+    let rotationQuit = Task { @MainActor in
+      await rotated.prepareToTerminate()
+      rotationDrained.signal()
+    }
+    try await Task.sleep(nanoseconds: 20_000_000)
+    require(!tryAcquire(rotationDrained), "Quit abandoned an in-flight rotation")
+    DelayedRefreshURLProtocol.release.signal()
+    await rotationQuit.value
+    require(rotated.credentials?.refreshToken == "rotated-refresh" && !rotated.connecting,
+      "Cancelled caller prevented a valid refresh response from reaching Keychain")
+    await ai.prepareToTerminate()
+    await key.prepareToTerminate()
+  }
+
   @MainActor private static func aiRecoveryTests(directory: URL) async throws {
+    try await credentialWriteTests(directory: directory.appendingPathComponent("credential-writes"))
     mark("AI service recovery")
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [RecoveryURLProtocol.self]
@@ -309,6 +447,43 @@ private final class WeakReference<T: AnyObject> {
     let releasedDeferredStore = WeakReference(deferredStore)
     deferredStore = nil
     try await waitReleased(releasedDeferredStore, "Deferred startup retained an unused Store")
+
+    mark("shutdown resumes async requests")
+    let interrupted = Store(engine: try EngineProcess(executableURL: python,
+      arguments: [fixture, "hang_after_load", "-"], timeout: 30), startMonitoring: false)
+    for _ in 0..<500 where interrupted.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+    require(!interrupted.busy, "Async shutdown fixture did not load")
+    let receiptPlan = AIPendingPlan(id: UUID(), workspace: AIWorkspace(scope: UUID(), revision: 0),
+      batch: AIQuestBatch(creates: [], updates: [], deletes: []), archives: [], referenceTitles: [:])
+    var interruptedResults = 0
+    var interruptedFailures = 0
+    let requests = (0..<2).map { _ in
+      Task { @MainActor in
+        do { _ = try await interrupted.aiReceipt(for: receiptPlan) }
+        catch { interruptedFailures += 1 }
+        interruptedResults += 1
+      }
+    }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    interrupted.shutdown()
+    for _ in 0..<100 where interruptedResults != 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+    require(interruptedResults == 2 && interruptedFailures == 2,
+      "Shutdown stranded an in-flight or queued async request")
+    for request in requests { await request.value }
+
+    mark("sheet completion scope")
+    let sheets = Store(startMonitoring: false)
+    sheets.sheet = .skill
+    let firstPresentation = sheets.sheetGeneration
+    sheets.sheet = nil
+    sheets.sheet = .quest
+    let currentPresentation = sheets.sheetGeneration
+    sheets.dismissSheet(ifGeneration: firstPresentation)
+    require(sheets.sheet != nil && sheets.sheetGeneration == currentPresentation,
+      "A stale save dismissed the replacement form")
+    sheets.dismissSheet(ifGeneration: currentPresentation)
+    require(sheets.sheet == nil, "A successful save did not dismiss its own form")
+    sheets.shutdown()
 
     mark("notes")
     let log = directory.appendingPathComponent("commands.jsonl")
@@ -473,35 +648,72 @@ private final class WeakReference<T: AnyObject> {
     var uptime: TimeInterval = 100
     var browserReply: ((FocusSiteObservation) -> Void)?
     var reportedSite: FocusSiteObservation?
-    let reporter = FocusReporter(currentBundle: { browser }, now: { uptime }, readHost: { _, reply in browserReply = reply })
-    reporter.onReport = { _, site in reportedSite = site }
-    reporter.sample(readSite: true)
+    var reportedFocus: FocusReport?
+    var wallTime: UInt64 = 100_000
+    let reporter = FocusReporter(currentBundle: { browser }, now: { uptime }, wallTimeMS: { wallTime },
+      readHost: { _, reply in browserReply = reply })
+    reporter.onReport = { report in reportedSite = report.site; reportedFocus = report }
+    reporter.sample(sessionID: "first", readSite: true)
     require(reportedSite == .unavailable, "A pending browser query was reported as observed")
     browserReply?(.observed("example.com"))
     require(reportedSite == .observed("example.com"), "Focus report did not record the site")
-    reporter.sample(readSite: true)
+    reporter.sample(sessionID: "first", readSite: true)
     browserReply?(.unavailable)
     require(reportedSite == .unavailable, "A failed browser query retained the known site")
-    reporter.sample(readSite: true)
+    reporter.sample(sessionID: "first", readSite: true)
     browserReply?(.observed(nil))
     require(reportedSite == .observed(nil), "A blank browser tab was reported as unavailable")
     uptime += 2.1
-    reporter.sample(readSite: true)
+    reporter.sample(sessionID: "first", readSite: true)
     require(reportedSite == .unavailable, "Expired browser observations kept authorizing focus")
     uptime += 2.1
     browserReply?(.observed("example.com"))
     require(reportedSite == .unavailable, "A delayed browser response authorized stale focus")
-    reporter.sample(readSite: true)
+    reporter.sample(sessionID: "first", readSite: true)
     browser = "com.apple.TextEdit"
     browserReply?(.observed("example.com"))
     require(reportedSite == .unavailable, "A browser response outlived the frontmost application")
-    reporter.sample(readSite: true)
+    reporter.sample(sessionID: "first", readSite: true)
     require(reportedSite == .observed(nil), "A non-browser app unexpectedly needed a tab check")
     reporter.stop()
     browser = "com.apple.Safari"
     browserReply = nil
-    reporter.sample(readSite: true, skipSiteFor: [browser])
+    reporter.sample(sessionID: "first", readSite: true, skipSiteFor: [browser])
     require(browserReply == nil && reportedSite == .observed(nil), "A listed browser triggered a tab check")
+
+    reporter.sample(sessionID: "first", readSite: true)
+    let previousSessionReply = browserReply
+    reporter.sample(sessionID: "second", readSite: true)
+    previousSessionReply?(.observed("previous.example"))
+    require(reportedFocus?.sessionID == "second" && reportedSite == .unavailable,
+      "A browser result authorized another session")
+    wallTime += 200
+    uptime += 0.2
+    browserReply?(.observed("example.com"))
+    require(reportedFocus?.observedAtMS == 100_000,
+      "Browser latency was added to the focus observation's lifetime")
+    wallTime += 300
+    uptime += 0.3
+    reporter.sample(sessionID: "second", readSite: true)
+    require(reportedFocus?.observedAtMS == 100_000 && reportedSite == .observed("example.com"),
+      "A cached focus report acquired a fresh timestamp")
+    let beforePauseReply = browserReply
+    reporter.invalidate()
+    reporter.sample(sessionID: "second", readSite: true)
+    beforePauseReply?(.observed("before-pause.example"))
+    require(reportedSite == .unavailable, "A browser reply survived pause/resume invalidation")
+    let queryTime = wallTime
+    wallTime += 1_000
+    uptime += 1
+    reporter.sample(sessionID: "second", readSite: true)
+    require(reportedSite == .unavailable && reportedFocus?.observedAtMS == queryTime,
+      "A repeated pending sample superseded its own browser query")
+    wallTime += 500
+    uptime += 0.5
+    browserReply?(.observed("example.com"))
+    require(reportedSite == .observed("example.com") && reportedFocus?.observedAtMS == queryTime,
+      "A browser query slower than one sample interval could never confirm focus")
+    reporter.stop()
 
     mark("scoped")
     let scopedLog = directory.appendingPathComponent("scoped-notes.jsonl")
@@ -601,6 +813,36 @@ private final class RecoveryURLProtocol: URLProtocol {
     } else if Self.status == 200 {
       data = Data(#"{"data":[{"id":"gpt-6-luna"}]}"#.utf8)
     } else { data = Data(#"{"error":"invalid_grant"}"#.utf8) }
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+
+private final class DelayedRefreshURLProtocol: URLProtocol {
+  static let entered = DispatchSemaphore(value: 0)
+  static let release = DispatchSemaphore(value: 0)
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    guard request.timeoutInterval <= 30 else {
+      client?.urlProtocol(self, didFailWithError: AIProblem("OAuth inherited the streaming timeout."))
+      return
+    }
+    let isToken = request.url!.path.hasSuffix("/oauth/token")
+    if isToken {
+      Self.entered.signal()
+      guard Self.release.wait(timeout: .now() + 5) == .success else {
+        client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+        return
+      }
+    }
+    let data = isToken
+      ? Data(#"{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":3600,"token_type":"Bearer","scope":"chatgpt.tokens.use.direct"}"#.utf8)
+      : Data(#"{"models":[{"slug":"gpt-6-luna","visibility":"list"}]}"#.utf8)
+    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+      headerFields: ["Content-Type":"application/json"])!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: data)
     client?.urlProtocolDidFinishLoading(self)

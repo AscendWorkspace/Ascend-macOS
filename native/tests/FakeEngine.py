@@ -30,7 +30,7 @@ if mode == 'blocked_write':
     time.sleep(60)
 for line in sys.stdin:
     command = json.loads(line)
-    if mode == 'hang':
+    if mode == 'hang' or (mode == 'hang_after_load' and command['command'] != 'load'):
         time.sleep(60)
     if mode == 'partial':
         print('{"ok":true', end='', flush=True)
