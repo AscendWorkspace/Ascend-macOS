@@ -67,7 +67,7 @@ Ascend supports English and Russian and uses native SwiftUI and AppKit interface
 
 A ZIP archive and SHA-256 checksums are also provided with the public beta release.
 
-> **Beta notice:** Ascend is under active development. The automated beta build is ad-hoc signed and not notarized by Apple, so Gatekeeper may show a security warning. Back up your data regularly when using pre-release builds. See the [beta.2 implementation report](docs/0.8.0-beta.2-implementation.md) for validation details and known limitations.
+> **Beta notice:** Ascend is under active development. The automated beta build is ad-hoc signed and not notarized by Apple, so Gatekeeper may show a security warning. Back up your data regularly when using pre-release builds.
 
 ## Build from source
 
