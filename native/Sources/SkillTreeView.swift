@@ -117,6 +117,13 @@ struct SkillTreeView: View {
           }
         ) {
           selected = id
+        }.contextMenu {
+          Button("Edit") { store.sheet = .editSkill(id) }
+          Button("Delete", role: .destructive) {
+            store.navigate(.skills)
+            store.skillSelection = [id]
+            store.confirmSkillDelete = true
+          }
         }
       }
     }
@@ -138,23 +145,24 @@ struct SkillTreeView: View {
                 .frame(width: 48, height: 48).background(
                   current.color.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
               Spacer()
-              Label(LocalizedStringKey(current.title), systemImage: current.symbol).font(
+              if current != .locked { Label(LocalizedStringKey(current.title), systemImage: current.symbol).font(
                 .system(size: 10, weight: .medium)
               )
-              .foregroundStyle(current.color)
+              .foregroundStyle(current.color) }
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
               Text(skill.displayTitle).font(.system(size: 21, weight: .semibold)).fixedSize(
                 horizontal: false, vertical: true)
+              if current == .locked { Image(systemName: "lock.fill").help("Locked").accessibilityLabel("Locked") }
               PencilButton(label: "Edit skill") { store.sheet = .editSkill(skill.id) }
                 .disabled(store.busy)
             }
             Text(LocalizedStringKey(treeDomain(skill.domain).title)).font(.system(size: 12))
               .foregroundStyle(
                 .secondary)
-            Text(FocusList.summary(skill))
+            if skill.restrictsFocus { Text(FocusList.summary(skill))
             .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(
-              horizontal: false, vertical: true)
+              horizontal: false, vertical: true) }
           }
           HStack(spacing: 0) {
             treeMetric("Experience", value: "\(number(Double(skill.xp_milli) / 1000)) XP")
@@ -183,7 +191,7 @@ struct SkillTreeView: View {
             } label: {
               Label("Verify mastery…", systemImage: "checkmark.seal")
                 .frame(maxWidth: .infinity)
-            }.buttonStyle(.borderedProminent).controlSize(.large)
+            }.buttonStyle(.borderedProminent).controlSize(.large).pointingHandCursor()
               .disabled(!state.canVerifySkill(skill.id, summary: summary))
             if !state.skillQuestsCompleted(skill.id) {
               HintButton(text: "Complete all quests to verify this skill.")
@@ -210,7 +218,7 @@ struct SkillTreeView: View {
                   }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
                     .contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).pointingHandCursor()
               }
             }
           }
@@ -265,7 +273,7 @@ struct SkillTreeView: View {
               Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.secondary)
                 .padding(.top, 4)
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-          }.buttonStyle(.plain).disabled(parent == nil)
+          }.buttonStyle(.plain).pointingHandCursor().disabled(parent == nil)
         }
       }
     }
@@ -372,7 +380,7 @@ private struct TreeNode: View {
     .accessibilityAction(named: Text("Quest tree"), onOpen)
     .accessibilityLabel("\(skill.displayTitle), \(L(status.title))")
     .accessibilityValue("\(number(Double(skill.xp_milli) / 1000)) XP")
-    .accessibilityAddTraits(selected ? [.isSelected] : [])
+    .accessibilityAddTraits(selected ? [.isSelected] : []).pointingHandCursor()
   }
 }
 

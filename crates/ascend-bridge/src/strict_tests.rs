@@ -137,7 +137,7 @@ fn strict_time_is_authoritative_and_discard_awards_nothing() {
         .to_string()
         .contains("строгую")
     );
-    f.0.pending = Some(f.0.state.clone());
+    f.0.pending = Some((f.0.state.clone(), None));
     assert!(f.0.run(Command::ConfirmImport).is_err());
     f.0.run(Command::DiscardSession { id: Id::new_v4() })
         .unwrap();
@@ -438,4 +438,41 @@ fn normal_completion_cannot_orphan_or_replace_another_active_session() {
     assert_eq!(f.0.state.quests[0].status, Status::Completed);
     f.0.run(complete(session, f.2)).unwrap();
     assert_eq!(f.0.state.sessions.len(), 1);
+}
+
+#[test]
+fn stale_csv_preview_cannot_replace_newer_timer_or_profile() {
+    let mut f = Fixture::new(false);
+    let path = f.1.join("history.csv");
+    f.0.repo.export_csv(&f.0.state, &path).unwrap();
+    f.0.run(Command::PreviewImport { path }).unwrap();
+    f.0.state.active.as_mut().unwrap().elapsed_seconds = 90;
+    f.0.repo.checkpoint(&f.0.state).unwrap();
+    assert!(f.0.run(Command::ConfirmImport).is_err());
+    assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, 90);
+}
+#[test]
+fn reopening_does_not_reinterpret_future_routine_history() {
+    let mut f = Fixture::new(false);
+    let today = day();
+    f.0.repo
+        .apply(&mut f.0.state, |s| {
+            s.set_routine(vec!["Old".into()], true, today)?;
+            let id = s.routine_on(today).unwrap().items[0].id;
+            s.set_routine_item(today, today, id, true)?;
+            s.set_routine(vec!["New".into()], true, today + chrono::Duration::days(1))?;
+            Ok(())
+        })
+        .unwrap();
+    let before =
+        serde_json::to_value((&f.0.state.routine_versions, &f.0.state.routine_days)).unwrap();
+    let reopened = Engine::open(f.1.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value((
+            &reopened.state.routine_versions,
+            &reopened.state.routine_days
+        ))
+        .unwrap(),
+        before
+    );
 }

@@ -30,7 +30,7 @@ struct WorkspaceDatePicker: View {
     }
     .buttonStyle(DashboardOutlineButton())
     .accessibilityLabel(Text(title))
-    .accessibilityValue(Text(verbatim: value))
+    .accessibilityValue(Text(verbatim: value)).pointingHandCursor()
     .workspacePopover(isPresented: $shown) { calendarPanel }
   }
 
@@ -65,7 +65,7 @@ struct WorkspaceDatePicker: View {
         } label: {
           Text("Today").modifier(WorkspaceActionLabel())
         }
-        .buttonStyle(DashboardOutlineButton())
+        .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
         Spacer(minLength: 0)
       }
     }
@@ -88,7 +88,7 @@ struct WorkspaceDatePicker: View {
     }
     .buttonStyle(DashboardOutlineButton())
     .accessibilityLabel(Text(label))
-    .help(label)
+    .help(label).pointingHandCursor()
   }
 
   private func dayButton(_ date: Date) -> some View {
@@ -114,7 +114,7 @@ struct WorkspaceDatePicker: View {
     .buttonStyle(CalendarDayStyle(selected: selected))
     .accessibilityLabel(Text(verbatim: date.formatted(Date.FormatStyle(
       date: .complete, time: .omitted, locale: locale, calendar: calendar, timeZone: timeZone))))
-    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityAddTraits(selected ? .isSelected : []).pointingHandCursor()
   }
 
   private func startOfMonth(_ date: Date) -> Date {

@@ -1,17 +1,20 @@
 # CI and release builds
 
-Run from the root of the repository on an Apple Silicon Mac with Xcode command-line tools, Rust, Python 3 and CMake installed. `ccache` is optional locally (`brew install ccache`).
+Run `./scripts/run-ci.sh all` on an Apple Silicon Mac. Individual groups are `rust`, `build`, `swift`, `integration`, and `stability`. Local groups run sequentially; GitHub jobs use isolated checkouts. The aggregate `macOS app` check includes Rust, MSRV, build, Swift, integration and stability results.
 
-```sh
-./scripts/run-ci.sh all
-./scripts/package-release.sh
-(cd dist && shasum -a 256 -c SHA256SUMS.txt)
-```
+Rust is pinned to 1.100.1 in `rust-toolchain.toml`; CI also tests the declared MSRV with `cargo +1.90.0 test --workspace --locked`. GitHub Actions use full upstream commit IDs. macOS jobs select the macos-26 runner generation and `/Applications/Xcode_27.2.app/Contents/Developer`. If that Xcode installation is unavailable on the hosted runner, the job fails instead of silently selecting another SDK. Local validation used Xcode 27.2 (27B52), Swift 6.4.2, arm64, deployment target macOS 13.0. Hosted execution and macOS 13 runtime acceptance remain separate checks.
 
-Individual groups: `rust`, `build`, `swift`, `integration`, `stability`. The `all` command runs the same groups sequentially to avoid races in a shared local build directory; CI runs them in isolated jobs. Existing optimized test builds and the full signed app build are retained. The stability group includes the bridge smoke test. The integration and stability jobs independently build the release engine and the stability job generates its icon fixture. The `macOS app` summary job preserves the existing check name and fails if any of the four macOS groups fails. Keep both `Rust` and `macOS app` required if using branch protection.
+CMake and optional ccache come from the runner; their actual versions are recorded in the build manifest, and compiler/SDK/tool versions participate in the Whisper cache key. These tools and runner image updates remain controlled but mutable inputs; bit-for-bit reproducibility is not claimed. The pinned Whisper commit, checkout verification, patch restoration, Cargo.lock and `--locked` are retained.
 
-CI caches Rust per job and source hash, Swift modules per SDK/compiler/checkout path, and Whisper C/C++ objects via ccache. The first run may be cold; use step timings and ccache statistics to compare later runs. No source-change filters skip tests.
+`assets/Version.json` defines the product release, bundle version, build and IPC protocol. `scripts/check-version.py` checks the plist against it. Rust's independent engine version stays 0.10.1. `ascend-engine --version` reports all identities without opening a profile. Builds embed `BuildManifest.json`; `scripts/verify-artifact.py <app>` checks the executable, plist, helper and manifest. The app rejects an incompatible reported IPC protocol.
 
-The Release workflow runs all checks for a pushed version tag, downloads the app artifact from that run, verifies the version against `CFBundleShortVersionString`, packages and verifies the DMG/ZIP and creates a **draft** release with the three assets. It will not overwrite an existing release. To use it, merge the changes into the release branch, update `assets/Info.plist` as needed, and push a tag such as `v0.8.0-beta.1`. Then edit the draft notes and publish manually. A normal CI run still provides the original `ASCEND-macos` tar artifact. The automated release is ad-hoc signed, not notarized. Local Developer ID builds can use the existing signing configuration; notarization remains a separate step.
+The release workflow verifies the exact product version against the tag and creates a **draft**. Beta tags remain explicitly ad-hoc signed and not notarized. Stable tags require the protected `release` environment and these secrets:
 
-`package-release.sh` verifies the source app and extracted ZIP signatures, checks arm64 binaries, verifies the disk image and writes SHA-256 checksums. Before publication, also mount the DMG, install the app on a test Mac and verify first-launch behavior. `codesign --verify` does not mean Gatekeeper will accept an unnotarized download.
+- `DEVELOPER_ID_P12_BASE64`, `DEVELOPER_ID_P12_PASSWORD`, `DEVELOPER_ID_IDENTITY` (a Developer ID Application identity).
+- `NOTARY_APPLE_ID`, `APPLE_TEAM_ID`, `NOTARY_PASSWORD` (app-specific password).
+
+Stable packaging requires `ASCEND_RELEASE_MODE=stable`, `ASCEND_CODESIGN_IDENTITY` and `ASCEND_NOTARY_PROFILE`. The workflow creates a temporary keychain, signs nested executables/helper before the outer app with hardened runtime and timestamps, then deletes signing material. `package-release.sh` notarizes and staples the app, packages it, notarizes/staples the DMG, verifies the extracted ZIP, signatures, Gatekeeper assessment, manifest, architecture and checksums before replacing deliverables. No publication is automatic; the release remains a draft. Missing credentials or rejection fail the job. Local development builds remain available without Developer ID.
+
+Before stable distribution, perform a clean quarantined download/install and upgrade on minimum/current supported macOS, verify permissions and notification helper identity, and complete the runtime matrix in the beta implementation report. No real notarization or stable release was performed during this change.
+
+For an isolated native UI check, use `ASCEND.app/Contents/MacOS/ASCEND --isolated-ui-test --data-dir <temporary-directory>`. This skips account credential reads, legacy chat migration and AI model loading. Supply `-appearance light` or `-appearance dark` as launch arguments to inspect themes without changing the saved preference. Only synthetic profiles should be used.

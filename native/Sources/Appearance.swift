@@ -31,6 +31,58 @@ import SwiftUI
   }
 }
 
+// Only the currently hovered enabled control owns the hand cursor. Avoid a
+// global NSCursor push/pop stack: views can disappear or become disabled in
+// a different order when forms, popovers and navigation change.
+@MainActor private enum ButtonCursorOwner {
+  private static var current: UUID?
+
+  static func enter(_ id: UUID) {
+    current = id
+    NSCursor.pointingHand.set()
+  }
+
+  static func leave(_ id: UUID) {
+    guard current == id else { return }
+    current = nil
+    // Do not overwrite a text, resize or drag cursor already chosen elsewhere.
+    if NSCursor.current == NSCursor.pointingHand { NSCursor.arrow.set() }
+  }
+}
+
+private struct PointingHandCursor: ViewModifier {
+  @Environment(\.isEnabled) private var enabled
+  @State private var id = UUID()
+  @State private var hovered = false
+
+  func body(content: Content) -> some View {
+    content
+      .onContinuousHover { phase in
+        switch phase {
+        case .active:
+          hovered = true
+          if enabled { ButtonCursorOwner.enter(id) }
+        case .ended:
+          hovered = false
+          ButtonCursorOwner.leave(id)
+        }
+      }
+      .onChange(of: enabled) { value in
+        if value && hovered { ButtonCursorOwner.enter(id) }
+        else { ButtonCursorOwner.leave(id) }
+      }
+      .onDisappear {
+        hovered = false
+        ButtonCursorOwner.leave(id)
+      }
+  }
+}
+
+extension View {
+  /// Preserve the existing Button style, action, focus and hit testing.
+  func pointingHandCursor() -> some View { modifier(PointingHandCursor()) }
+}
+
 enum AppStyle {
   private static let lightAccent = NSColor(white: 0.23, alpha: 1)
   static let accent = adaptive(dark: .white, light: lightAccent)
@@ -155,7 +207,7 @@ struct HintButton: View {
         .frame(width: 16, height: 16)
     }
     .buttonStyle(.borderless)
-    .accessibilityLabel("Details")
+    .accessibilityLabel("Details").pointingHandCursor()
     .popover(isPresented: $shown) {
       Text(L(text))
         .font(.system(size: 13))
@@ -177,7 +229,7 @@ struct PencilButton: View {
     }
     .buttonStyle(.borderless)
     .help(label)
-    .accessibilityLabel(Text(label))
+    .accessibilityLabel(Text(label)).pointingHandCursor()
   }
 }
 
@@ -262,7 +314,7 @@ struct ThemeChooser: View {
       .contentShape(Capsule())
     }
     .buttonStyle(.plain)
-    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityAddTraits(selected ? .isSelected : []).pointingHandCursor()
   }
 
 }
@@ -301,6 +353,7 @@ enum QuestStatusIcon: String {
 }
 
 struct ProgressTrack: View {
+  @AppStorage("motionEffects") private var motion = MotionPreference.system
   @Environment(\.colorScheme) private var scheme
   @Environment(\.locale) private var locale
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -325,7 +378,7 @@ struct ProgressTrack: View {
             colors: [monochrome ? fill : fill.opacity(0.7), fill], startPoint: .leading, endPoint: .trailing)
         ).frame(width: max(0, proxy.size.width * fraction))
       }
-    }.frame(height: height).animation(reduceMotion || !animate ? nil : .easeOut(duration: 0.2), value: fraction)
+    }.frame(height: height).animation(!motion.allowsAnimation(systemReduced: reduceMotion) || !animate ? nil : .easeOut(duration: 0.2), value: fraction)
       .accessibilityElement().accessibilityLabel("Progress").accessibilityValue(
         L("%d percent", Int(fraction * 100)))
   }
@@ -360,7 +413,7 @@ struct EmptyState: View {
       if let buttonTitle, let action {
         Button(L(buttonTitle), action: action)
           .buttonStyle(.bordered)
-          .controlSize(.regular)
+          .controlSize(.regular).pointingHandCursor()
       }
     }
     .multilineTextAlignment(compact ? .leading : .center)
@@ -416,7 +469,7 @@ struct CanvasTabs<Value: Hashable>: View {
         .buttonStyle(.plain)
         .focused($focused, equals: option.value)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityHint(option.value == attentionValue ? Text("Needs attention") : Text(""))
+        .accessibilityHint(option.value == attentionValue ? Text("Needs attention") : Text("")).pointingHandCursor()
       }
     }
     .onMoveCommand { direction in

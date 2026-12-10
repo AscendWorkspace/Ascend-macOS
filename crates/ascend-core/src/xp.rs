@@ -23,7 +23,13 @@ pub fn practice(seconds: u32, estimate_minutes: u32, difficulty: f64, prior_seco
     ] {
         weighted += (end.min(high).saturating_sub(start.max(low))) as f64 * r;
     }
-    let milli = (weighted / 150.0 * difficulty * 1000.0).round() as u64;
+    let cumulative = |seconds: u64| -> u64 {
+        let total = seconds.min(10800) as f64
+            + seconds.saturating_sub(10800).min(7200) as f64 * 0.5
+            + seconds.saturating_sub(18000) as f64 * 0.25;
+        (total / 150.0 * difficulty * 1000.0).round() as u64
+    };
+    let milli = cumulative(end).saturating_sub(cumulative(start));
     let effective_r = if credited == 0 {
         1.0
     } else {
@@ -88,6 +94,18 @@ mod tests {
         assert_eq!(practice(3000, 50, 1.1, 0).milli, 22000);
         assert_eq!(practice(99999, 20, 1.0, 0).credited_seconds, 1500);
         assert_eq!(practice(0, 0, 1.0, 0).milli, 0);
+    }
+    #[test]
+    fn second_sized_partitions_preserve_xp_across_tiers() {
+        for difficulty in [0.5, 0.7, 1.0, 1.1, 1.5, 2.0] {
+            for start in [0, 10799, 10800, 17999, 18000, 20000] {
+                let total = practice(1500, 25, difficulty, start).milli;
+                let split: u64 = (start..start + 1500)
+                    .map(|prior| practice(1, 25, difficulty, prior).milli)
+                    .sum();
+                assert_eq!(total, split, "difficulty {difficulty}, prior {start}");
+            }
+        }
     }
     #[test]
     fn level_boundaries() {

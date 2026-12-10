@@ -909,3 +909,19 @@
 "AI access denied. Sign out and sign in again in Settings." = "Доступ к ИИ запрещён. Выйдите и войдите снова в настройках.";
 
 "Enable context in the AI chat options to propose quest changes." = "Включите контекст в меню параметров чата ИИ, чтобы предложить изменения квестов.";
+
+"Edit journal entry" = "Редактировать запись";
+"Delete journal entry?" = "Удалить запись журнала?";
+"Discard draft" = "Удалить черновик";
+"Create for current page" = "Создать на текущей странице";
+"Backup unavailable" = "Резервное копирование недоступно";
+"Quit cancelled. Wait for accepted changes to finish, then try again." = "Выход отменён. Дождитесь сохранения принятых изменений и повторите попытку.";
+"Incompatible local engine protocol." = "Несовместимая версия протокола локального движка.";
+"Reconnect ChatGPT" = "Подключить ChatGPT снова";
+"Reconnect ChatGPT in Settings. Your local conversation is preserved." = "Подключите ChatGPT снова в настройках. Локальная история диалога сохранена.";
+"AI access denied. Check account permissions and availability." = "Доступ к ИИ запрещён. Проверьте разрешения аккаунта и доступность сервиса.";
+"A habit counts toward this skill after %d completed days." = "Привычка засчитывается для навыка после %d завершённых дней.";
+"Step %d of 3" = "Шаг %d из 3";
+"Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. A habit establishes a skill after its planned number of completed days, with a minimum of 7 distinct days." = "Привычки дают 1 XP, не более 4 XP в день; время учитывается в R. Для освоения навыка привычка требует запланированного числа завершённых дней, но не менее 7 разных дней.";
+
+"Enable ChatGPT plan usage" = "Разрешить использование плана ChatGPT";

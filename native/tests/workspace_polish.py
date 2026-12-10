@@ -16,7 +16,7 @@ assert 'decoration.attach(to: scroll)' in (root/'AINativePromptEditor.swift').re
 assert 'WorkspaceMultilineEditor(' in (root/'Forms.swift').read_text()
 assert 'CFBundleShortVersionString' not in (root/'SettingsView.swift').read_text()
 sidebar = (root/'SidebarIsland.swift').read_text()
-assert 'versionGesture.press(at:' in sidebar and 'CFBundleShortVersionString' in sidebar
+assert 'versionGesture.press(at:' in sidebar and 'ASCENDProductVersion' in sidebar
 assert '2_500_000_000' in sidebar and 'versionVisible = false' in sidebar
 assert 'Answer directly, concisely and neutrally' in (root/'AIService.swift').read_text()
 assert 'DashboardTopSizing.orbDiameter(compact: compact)' in (root/'SessionHeroView.swift').read_text()

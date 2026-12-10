@@ -36,7 +36,7 @@ struct SessionStartView: View {
                 .foregroundStyle(lightPlaceholder ? Color.secondary : Color.white.opacity(0.7))
               Button(L(presence.requesting ? "Waiting for permission…" : "Enable camera")) {
                 presence.enableForPreparation()
-              }.disabled(presence.requesting || store.busy)
+              }.pointingHandCursor().disabled(presence.requesting || store.busy)
             }
           }
           VStack {
@@ -59,7 +59,7 @@ struct SessionStartView: View {
             Text(L(key)).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
           }
-          Button("Open camera settings…") { presence.openSettings() }.buttonStyle(.borderless)
+          Button("Open camera settings…") { presence.openSettings() }.buttonStyle(.borderless).pointingHandCursor()
         }
         HStack {
           Spacer()
@@ -129,7 +129,7 @@ struct StrictSessionStatus: View {
       }
       Spacer(minLength: 4)
       Button { confirmDiscard = true } label: { Image(systemName: "xmark.circle") }
-        .buttonStyle(.plain).foregroundStyle(.secondary).help("Discard strict session…")
+        .buttonStyle(.plain).foregroundStyle(.secondary).help("Discard strict session…").pointingHandCursor()
     }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
       .background(AppStyle.accent.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
       .confirmationDialog("Discard this session?", isPresented: $confirmDiscard, titleVisibility: .visible) {

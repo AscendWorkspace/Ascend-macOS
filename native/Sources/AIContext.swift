@@ -646,6 +646,7 @@ struct AIContext: Sendable {
     return ids.count == 1 ? ids.first : nil
   }
 
+#if ASCEND_LEGACY_ROUTING_TESTS
   static func routingCatalog(state: GameState, prompt: String, history: [AIMessage]) throws -> String {
     let terms = Set(aiWords(prompt) + history.suffix(4).flatMap { aiWords($0.content) })
     let skills = state.skills.map { ["id": $0.id, "title": aiBoundedText($0.title, bytes: 160)] }
@@ -675,6 +676,7 @@ struct AIContext: Sendable {
     return String(decoding: data, as: UTF8.self)
   }
 
+#endif
   static func dialogueSkill(state: GameState, history: [AIMessage]) -> String? {
     for turn in history.reversed() where turn.role == "user" && turn.localOnly != true {
       let words = aiWords(turn.content)

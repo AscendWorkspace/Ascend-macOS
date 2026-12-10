@@ -33,6 +33,7 @@ pub struct Repository {
     revision: i64,
     ai_scope: Id,
     ai_revision: i64,
+    pub backup_warning: Option<String>,
 }
 
 struct AiReceipt<'a> {
@@ -76,6 +77,7 @@ impl Repository {
             revision: 0,
             ai_scope: Id::nil(),
             ai_revision: 0,
+            backup_warning: None,
         };
         let mut state = repo.load()?;
         // A crash or shutdown never silently counts time spent away.
@@ -83,7 +85,7 @@ impl Repository {
             active.running = false;
             active.presence_confirmed = false;
         }
-        repo.daily_backup()?;
+        repo.maintain_backup();
         Ok((repo, state))
     }
     fn rows<T: DeserializeOwned>(&self, table: &str) -> Result<Vec<T>> {
@@ -400,6 +402,12 @@ impl Repository {
         })?;
         Ok(path)
     }
+    pub fn revision(&self) -> i64 {
+        self.revision
+    }
+    pub fn maintain_backup(&mut self) {
+        self.backup_warning = self.daily_backup().err().map(|e| e.to_string());
+    }
     pub fn daily_backup(&self) -> Result<()> {
         let dir = self.directory.join("backups");
         fs::create_dir_all(&dir)?;
@@ -707,6 +715,54 @@ fn with_temporary_file<E: From<std::io::Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_backup_maintenance_preserves_read_export_and_blocks_replace() {
+        let directory = dir();
+        let (repo, _) = Repository::open(&directory).unwrap();
+        drop(repo);
+        fs::remove_dir_all(directory.join("backups")).unwrap();
+        fs::write(directory.join("backups"), b"blocked").unwrap();
+        let (mut repo, mut state) = Repository::open(&directory).unwrap();
+        assert!(repo.backup_warning.is_some());
+        let before = serde_json::to_value(&state).unwrap();
+        repo.export_json(&state, &directory.join("recovery.json"))
+            .unwrap();
+        assert!(repo.replace(&mut state, GameState::default()).is_err());
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+        repo.load().unwrap();
+        drop(repo);
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn journal_edit_and_delete_are_atomic_and_persisted() {
+        let directory = dir();
+        let (mut repo, mut state) = Repository::open(&directory).unwrap();
+        let id = Id::new_v4();
+        let day = Local::now().date_naive();
+        repo.apply(&mut state, |s| {
+            s.journal.push(JournalEntry {
+                id,
+                day,
+                text: "Original".into(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            repo.apply(&mut state, |s| s.update_journal(id, " ".into()))
+                .is_err()
+        );
+        assert_eq!(repo.load().unwrap().journal[0].text, "Original");
+        repo.apply(&mut state, |s| s.update_journal(id, "Edited".into()))
+            .unwrap();
+        assert_eq!(repo.load().unwrap().journal[0].id, id);
+        assert_eq!(repo.load().unwrap().journal[0].day, day);
+        assert_eq!(repo.load().unwrap().journal[0].text, "Edited");
+        repo.apply(&mut state, |s| s.remove_journal(id)).unwrap();
+        assert!(repo.load().unwrap().journal.is_empty());
+        drop(repo);
+        fs::remove_dir_all(directory).unwrap();
+    }
     fn dir() -> PathBuf {
         std::env::temp_dir().join(format!("ascend-test-{}", Id::new_v4()))
     }

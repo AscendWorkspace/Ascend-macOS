@@ -84,7 +84,7 @@ struct SessionHeroView: View {
             Button { store.startSession(quest.id) } label: {
               Label(L("Start"), systemImage: "play.fill")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.bordered).pointingHandCursor()
             .disabled(!store.canStart || store.busy || !store.available(quest) || store.engineUnavailable)
             .padding(.top, 8)
           }
@@ -151,23 +151,9 @@ struct SessionControls: View {
   @State private var confirmCancel = false
 
   var body: some View {
-    HStack(spacing: 8) {
-      Button { if !store.busy { store.send("pause") } } label: {
-        Label(L(active.running ? "Pause" : "Resume"), systemImage: active.running ? "pause" : "play")
-      }
-      Button("Finish session") {
-        store.finish()
-        onFinish?()
-      }.fixedSize()
-      Button { notesShown.toggle() } label: { Image(systemName: "note.text") }
-        .accessibilityLabel("Session notes").help("Session notes")
-        .popover(isPresented: $notesShown) { SessionNotes(active: active, text: store.latestNotes(for: active)) }
-      Menu {
-        Button("Reset timer") { confirmReset = true }
-        Button("Cancel session", role: .destructive) { confirmCancel = true }
-      } label: { Image(systemName: "ellipsis").frame(width: 24, height: 22) }
-      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-      .accessibilityLabel("Session actions").help("Session actions")
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) { controls }
+      VStack(alignment: .leading, spacing: 8) { controls }
     }
     .buttonStyle(.bordered).disabled(store.busy)
     .confirmationDialog("Cancel this session?", isPresented: $confirmCancel, titleVisibility: .visible) {
@@ -178,6 +164,24 @@ struct SessionControls: View {
       Button("Reset timer", role: .destructive) { store.send("reset_timer") }
       Button("Cancel", role: .cancel) {}
     } message: { Text("Counted time for this session returns to zero.") }
+  }
+  @ViewBuilder private var controls: some View {
+      Button { if !store.busy { store.send("pause") } } label: {
+        Label(L(active.running ? "Pause" : "Resume"), systemImage: active.running ? "pause" : "play")
+      }.pointingHandCursor()
+      Button("Finish session") {
+        store.finish()
+        onFinish?()
+      }.fixedSize().pointingHandCursor()
+      Button { notesShown.toggle() } label: { Image(systemName: "note.text") }
+        .accessibilityLabel("Session notes").help("Session notes").pointingHandCursor()
+        .popover(isPresented: $notesShown) { SessionNotes(active: active, text: store.latestNotes(for: active)) }
+      Menu {
+        Button("Reset timer") { confirmReset = true }
+        Button("Cancel session", role: .destructive) { confirmCancel = true }
+      } label: { Image(systemName: "ellipsis").frame(width: 24, height: 22) }
+      .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+      .accessibilityLabel("Session actions").help("Session actions").pointingHandCursor()
   }
 }
 

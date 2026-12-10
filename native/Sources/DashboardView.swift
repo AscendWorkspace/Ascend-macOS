@@ -21,7 +21,7 @@ struct DashboardView: View {
             sessions: String(format: "%02d", practice.sessionsToday),
             vertical: wideTop)
           SessionHeroView(state: state, quest: practice.timerQuest,
-                          compact: DashboardTopSizing.timerWidth(contentWidth) < 700,
+                          compact: DashboardTopSizing.usesCompactTimer(contentWidth),
                           matchHeight: wideTop)
         }
         DashboardPairLayout(wide: sideBySide, summaryBesideTimer: wideTop) {
@@ -86,7 +86,7 @@ struct PracticeListView: View {
         Button { store.sheet = .quest } label: {
           Image(systemName: "plus").font(.system(size: 12, weight: .medium))
             .frame(width: 28, height: 28)
-        }.buttonStyle(DashboardOutlineButton()).accessibilityLabel("Create a quest").help("Create a quest")
+        }.buttonStyle(DashboardOutlineButton()).accessibilityLabel("Create a quest").help("Create a quest").pointingHandCursor()
       }
       RowDivider()
       practiceContent
@@ -146,7 +146,7 @@ struct PracticeListView: View {
             .font(.system(size: 11, weight: .semibold))
             .frame(width: 34, height: 30)
         }
-        .buttonStyle(DashboardOutlineButton())
+        .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
         .disabled(!store.canStart || store.busy)
         .accessibilityLabel("Start")
         .help("Start")
@@ -214,7 +214,9 @@ private struct DashboardMetrics: View {
           metricRow("Discipline", symbol: "scope", value: discipline, detail: "Discipline index")
           RowDivider()
           metricRow("Sessions", symbol: "checklist", value: sessions, detail: "Completed today")
-        }.frame(minHeight: 300, maxHeight: .infinity)
+        // Let the timer's intrinsic height determine the row when it is taller.
+        // A fixed 300 pt minimum here used to inflate both cards in the wide layout.
+        }.frame(maxHeight: .infinity)
       } else {
         GeometryReader { geometry in
           let width = max(0, geometry.size.width - 2)
@@ -233,15 +235,16 @@ private struct DashboardMetrics: View {
     }
   }
   private func metricRow(_ title: String, symbol: String, value: String, detail: String) -> some View {
-    HStack(spacing: 16) {
-      VStack(alignment: .leading, spacing: 7) {
+    HStack(spacing: 10) {
+      VStack(alignment: .leading, spacing: 4) {
         Label(L(title), systemImage: symbol).font(.system(size: 12)).foregroundStyle(.secondary)
         Text(L(detail)).font(.system(size: 11)).foregroundStyle(.secondary)
       }
-      Spacer(minLength: 8)
+      Spacer(minLength: 6)
       Text(verbatim: value).font(.system(size: 34, weight: .regular)).monospacedDigit()
         .lineLimit(1).minimumScaleFactor(0.55).modifier(SessionNumberTransition(value: value))
-    }.padding(.horizontal, 20).frame(minHeight: 96, maxHeight: .infinity)
+    }.padding(.horizontal, 16).padding(.vertical, 6)
+      .frame(minHeight: 64, maxHeight: .infinity)
       .accessibilityElement(children: .ignore).accessibilityLabel(Text(L(title)))
       .accessibilityValue(Text(verbatim: value))
   }

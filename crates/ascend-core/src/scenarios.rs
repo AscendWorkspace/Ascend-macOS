@@ -780,3 +780,105 @@ fn finishing_inside_the_estimate_is_accurate() {
     state.complete(slow).unwrap();
     assert!((discipline::calculate(&state, day()).precision - 0.5).abs() < 1e-8);
 }
+
+#[test]
+fn executed_economics_cannot_release_paid_budgets() {
+    let mut s = setup();
+    let mut project = quest(&s, QuestKind::Project);
+    project.estimate_minutes = 100;
+    project.bonus_milli = 40000;
+    let id = project.id;
+    s.create_quest(project).unwrap();
+    let mut c = completion(id);
+    c.seconds = 6000;
+    assert_eq!(s.complete(c).unwrap(), 80000);
+    let original = s.quests[0].clone();
+    let mut next = original.clone();
+    next.bonus_milli = 0;
+    assert!(s.update_quest(id, next).is_err());
+    let mut next = original.clone();
+    next.kind = QuestKind::Daily;
+    next.bonus_milli = 0;
+    assert!(s.update_quest(id, next).is_err());
+    let mut next = original.clone();
+    next.title = "Renamed".into();
+    s.update_quest(id, next).unwrap();
+    assert_eq!(s.character_xp_milli, 80000);
+    assert_eq!(s.sessions.len(), 1);
+    let mut child = quest(&s, QuestKind::Project);
+    child.dependencies = vec![id];
+    child.bonus_milli = 40000;
+    assert!(s.create_quest(child).is_err());
+}
+#[test]
+fn mastery_crosses_255_and_roundtrips_without_saturation() {
+    let mut s = setup();
+    let id = s.skills[0].id;
+    for _ in 0..256 {
+        let q = quest(&s, QuestKind::Daily);
+        let qid = q.id;
+        s.create_quest(q).unwrap();
+        s.complete(completion(qid)).unwrap();
+    }
+    s.skills[0].mastery = 255;
+    s.verify_mastery(id, "New independent evidence".into())
+        .unwrap();
+    assert_eq!(s.skills[0].mastery, 256);
+    let roundtrip: GameState = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    assert_eq!(roundtrip.skills[0].mastery, 256);
+    let before = serde_json::to_value(&s).unwrap();
+    assert!(
+        s.verify_mastery(id, "Beyond completed quests".into())
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(&s).unwrap(), before);
+}
+#[test]
+fn journal_edits_keep_identity_date_and_other_progress() {
+    let mut s = setup();
+    let id = Id::new_v4();
+    s.journal.push(JournalEntry {
+        id,
+        day: day(),
+        text: "Original".into(),
+    });
+    let other = Id::new_v4();
+    s.journal.push(JournalEntry {
+        id: other,
+        day: day(),
+        text: "Other".into(),
+    });
+    let xp = s.character_xp_milli;
+    assert!(s.update_journal(id, "   ".into()).is_err());
+    s.update_journal(id, " Edited ".into()).unwrap();
+    assert_eq!(s.journal[0].id, id);
+    assert_eq!(s.journal[0].day, day());
+    assert_eq!(s.journal[0].text, "Edited");
+    assert!(s.remove_journal(Id::new_v4()).is_err());
+    s.remove_journal(id).unwrap();
+    assert_eq!(s.journal.len(), 1);
+    assert_eq!(s.journal[0].id, other);
+    assert_eq!(s.character_xp_milli, xp);
+}
+
+#[test]
+fn habit_kind_edit_cannot_refill_the_daily_pool() {
+    let mut s = setup();
+    let mut first = None;
+    for _ in 0..4 {
+        let q = quest(&s, QuestKind::Habit);
+        first.get_or_insert(q.id);
+        let id = q.id;
+        s.create_quest(q).unwrap();
+        assert_eq!(s.complete(completion(id)).unwrap(), 1000);
+    }
+    let id = first.unwrap();
+    let mut changed = s.quests.iter().find(|q| q.id == id).unwrap().clone();
+    changed.kind = QuestKind::Daily;
+    assert!(s.update_quest(id, changed).is_err());
+    let fifth = quest(&s, QuestKind::Habit);
+    let id = fifth.id;
+    s.create_quest(fifth).unwrap();
+    assert_eq!(s.complete(completion(id)).unwrap(), 0);
+    assert_eq!(s.character_xp_milli, 4000);
+}

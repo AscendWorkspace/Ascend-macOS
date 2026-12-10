@@ -150,7 +150,7 @@ struct AIMarkdownView: View {
           Button {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(block.text, forType: .string)
-          } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.plain).help("Copy code").accessibilityLabel("Copy code")
+          } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.plain).help("Copy code").accessibilityLabel("Copy code").pointingHandCursor()
         }
         WorkspaceScrollView(.horizontal, showsIndicators: true) {
           Text(verbatim: block.text).font(.system(size: 12, design: .monospaced)).fixedSize(horizontal: true, vertical: true)

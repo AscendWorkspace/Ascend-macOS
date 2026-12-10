@@ -13,9 +13,18 @@ struct DependencyGraphLegend: Identifiable {
   var id: String { title }
 }
 
+private struct GraphInputBlockedKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+  var graphInputBlocked: Bool {
+    get { self[GraphInputBlockedKey.self] }
+    set { self[GraphInputBlockedKey.self] = newValue }
+  }
+}
+
 /// Shared viewport-sized renderer for skill and quest dependency graphs.
 struct DependencyGraph<Node: View>: View {
   @Environment(\.locale) private var locale
+  @Environment(\.graphInputBlocked) private var inputBlocked
   let layout: SkillTreeLayout
   let items: [DependencyGraphItem]
   @Binding var selected: String?
@@ -77,7 +86,7 @@ struct DependencyGraph<Node: View>: View {
         }
         .frame(width: size.width, height: size.height).clipped()
         .background {
-          GraphInputMonitor(onPan: { camera.pan(by: $0) }, onZoom: { factor, point in
+          GraphInputMonitor(enabled: !inputBlocked, onPan: { camera.pan(by: $0) }, onZoom: { factor, point in
             camera.zoom(to: camera.zoom * factor, around: point)
           }).allowsHitTesting(false)
         }
@@ -115,12 +124,12 @@ struct DependencyGraph<Node: View>: View {
         Spacer(minLength: 4)
         Text(countText).font(.system(size: 11)).foregroundStyle(.secondary)
         Button { buttonZoom(camera.zoom / 1.2) } label: { Image(systemName: "minus") }
-          .help("Zoom out").disabled(camera.zoom <= GraphViewport.minZoom)
+          .help("Zoom out").pointingHandCursor().disabled(camera.zoom <= GraphViewport.minZoom)
         Button { camera.fit(layout.size, in: viewportSize) } label: {
           Image(systemName: "arrow.up.left.and.arrow.down.right")
-        }.help("Fit tree")
+        }.help("Fit tree").pointingHandCursor()
         Button { buttonZoom(camera.zoom * 1.2) } label: { Image(systemName: "plus") }
-          .help("Zoom in").disabled(camera.zoom >= GraphViewport.maxZoom)
+          .help("Zoom in").pointingHandCursor().disabled(camera.zoom >= GraphViewport.maxZoom)
       }
       .buttonStyle(.borderless).controlSize(.small).padding(.horizontal, 16).padding(.vertical, 14)
     }
@@ -195,7 +204,7 @@ struct DependencyGraph<Node: View>: View {
               Spacer()
               Image(systemName: "arrow.turn.down.left").foregroundStyle(.secondary)
             }.font(.system(size: 12)).padding(12).contentShape(Rectangle())
-          }.buttonStyle(.plain)
+          }.buttonStyle(.plain).pointingHandCursor()
         }
       }
     }
@@ -211,15 +220,18 @@ struct DependencyGraph<Node: View>: View {
 /// A non-hit-testing AppKit view scopes scroll and pinch events to the graph.
 /// Discrete mouse wheels zoom around the pointer; precise trackpad scroll pans.
 private struct GraphInputMonitor: NSViewRepresentable {
+  var enabled: Bool
   var onPan: (CGSize) -> Void
   var onZoom: (CGFloat, CGPoint) -> Void
   func makeNSView(context: Context) -> GraphInputTarget {
     let view = GraphInputTarget()
+    view.interactionEnabled = enabled
     view.onPan = onPan
     view.onZoom = onZoom
     return view
   }
   func updateNSView(_ view: GraphInputTarget, context: Context) {
+    view.interactionEnabled = enabled
     view.onPan = onPan
     view.onZoom = onZoom
   }
@@ -229,6 +241,7 @@ private struct GraphInputMonitor: NSViewRepresentable {
 /// Also consulted by the workspace back-swipe monitor so it cannot steal graph pans.
 final class GraphInputTarget: NSView {
   private static let targets = NSHashTable<GraphInputTarget>.weakObjects()
+  var interactionEnabled = true
   var onPan: (CGSize) -> Void = { _ in }
   var onZoom: (CGFloat, CGPoint) -> Void = { _, _ in }
   private var monitor: Any?
@@ -245,7 +258,7 @@ final class GraphInputTarget: NSView {
     }
   }
   private func point(for event: NSEvent) -> CGPoint? {
-    guard let window, event.window === window, window.attachedSheet == nil,
+    guard interactionEnabled, let window, event.window === window, window.attachedSheet == nil,
       !isHiddenOrHasHiddenAncestor else { return nil }
     let point = convert(event.locationInWindow, from: nil)
     return visibleRect.contains(point) ? point : nil

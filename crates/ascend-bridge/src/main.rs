@@ -167,6 +167,13 @@ enum Command {
     Journal {
         text: String,
     },
+    UpdateJournal {
+        id: Id,
+        text: String,
+    },
+    DeleteJournal {
+        id: Id,
+    },
     ClearActivity,
     Status {
         id: Id,
@@ -198,7 +205,7 @@ enum Command {
 struct Engine {
     repo: Repository,
     state: GameState,
-    pending: Option<GameState>,
+    pending: Option<(GameState, Option<i64>)>,
     last: Instant,
     fraction: Duration,
     presence: Option<PresenceLease>,
@@ -283,10 +290,7 @@ impl Engine {
         Ok(due)
     }
     fn open(path: PathBuf) -> Result<Self> {
-        let (mut repo, mut state) = Repository::open(path)?;
-        if state.adopt_current_list(day()) {
-            repo.save(&state)?;
-        }
+        let (mut repo, state) = Repository::open(path)?;
         repo.checkpoint(&state)?;
         Ok(Self {
             repo,
@@ -368,7 +372,7 @@ impl Engine {
             return Err(error.into());
         }
         if self.backup_day != day() {
-            self.repo.daily_backup()?;
+            self.repo.maintain_backup();
             self.backup_day = day();
         }
         Ok(())
@@ -693,6 +697,13 @@ impl Engine {
                     Ok(())
                 })?;
             }
+            Command::UpdateJournal { id, text } => {
+                self.repo
+                    .apply(&mut self.state, |s| s.update_journal(id, text))?;
+            }
+            Command::DeleteJournal { id } => {
+                self.repo.apply(&mut self.state, |s| s.remove_journal(id))?;
+            }
             Command::ClearActivity => {
                 self.repo.apply(&mut self.state, |s| {
                     s.events.clear();
@@ -972,16 +983,26 @@ impl Engine {
                     Repository::read_import(&path)?
                 };
                 extra = json!({"preview":{"name":imported.settings.name,"skills":imported.skills.len(),"quests":imported.quests.len(),"sessions":imported.sessions.len()}});
-                self.pending = Some(imported);
+                let base = path
+                    .extension()
+                    .is_some_and(|v| v == "csv")
+                    .then(|| self.repo.revision());
+                self.pending = Some((imported, base));
             }
             Command::ConfirmImport => {
                 if self.state.active.as_ref().is_some_and(|a| a.strict) {
                     return Err(invalid("Завершите строгую сессию перед импортом данных").into());
                 }
-                let imported = self
+                let (imported, base) = self
                     .pending
                     .take()
                     .ok_or_else(|| invalid("Сначала выберите файл"))?;
+                if base.is_some_and(|revision| revision != self.repo.revision()) {
+                    return Err(invalid(
+                        "Данные изменились. Обновите предпросмотр CSV перед импортом",
+                    )
+                    .into());
+                }
                 self.repo.replace(&mut self.state, imported)?;
                 self.presence = None;
                 self.focus = None;
@@ -990,11 +1011,15 @@ impl Engine {
                 self.pending = None;
             }
             Command::Backup => {
-                extra = json!({"file":self.repo.backup()?});
+                let backup = self.repo.backup()?;
+                self.repo.maintain_backup();
+                extra = json!({"file":backup});
             }
         }
         if compact && !settled && self.snapshot_day == day() {
-            Ok(json!({"ok": true, "timer": {"active": self.state.active}}))
+            Ok(
+                json!({"ok": true, "backup_warning": self.repo.backup_warning, "timer": {"active": self.state.active}}),
+            )
         } else {
             self.snapshot_day = day();
             Ok(self.response(extra))
@@ -1021,7 +1046,7 @@ impl Engine {
             .map(|(name, value)| json!({"name":name,"value":value}))
             .collect();
         let (scope, revision) = self.repo.ai_workspace();
-        json!({"ok":true,"state":s,"ai_workspace":{"scope":scope,"revision":revision},"summary":{"today":today,"week":GameState::week(today),"level":l,"level_xp":current as f64/1000.0,"next_xp":next as f64/1000.0,"discipline":d.score,"preliminary":d.preliminary,"routine_score":d.routine.map(|v|v*100.0),"routine_today":routine_today,"balance":ascend_core::balance::development(s,GameState::week(today)),"suggested_minutes":r.suggested_minutes,"recommendation":r.title,"recommendation_detail":r.explanation,"proposed":ascend_planner::propose(s,today),"unlocked_skills":s.skills.iter().filter(|v|s.skill_unlocked(v)).map(|v|v.id).collect::<Vec<_>>(),"unlocked_quests":s.quests.iter().filter(|v|s.quest_unlocked(v)).map(|v|v.id).collect::<Vec<_>>(),"attributes":attrs,"history":history,"targets":targets,"directory":self.repo.directory},"extra":extra})
+        json!({"ok":true,"metadata":build_identity(),"backup_warning":self.repo.backup_warning,"state":s,"ai_workspace":{"scope":scope,"revision":revision},"summary":{"today":today,"week":GameState::week(today),"level":l,"level_xp":current as f64/1000.0,"next_xp":next as f64/1000.0,"discipline":d.score,"preliminary":d.preliminary,"routine_score":d.routine.map(|v|v*100.0),"routine_today":routine_today,"balance":ascend_core::balance::development(s,GameState::week(today)),"suggested_minutes":r.suggested_minutes,"recommendation":r.title,"recommendation_detail":r.explanation,"proposed":ascend_planner::propose(s,today),"unlocked_skills":s.skills.iter().filter(|v|s.skill_unlocked(v)).map(|v|v.id).collect::<Vec<_>>(),"unlocked_quests":s.quests.iter().filter(|v|s.quest_unlocked(v)).map(|v|v.id).collect::<Vec<_>>(),"attributes":attrs,"history":history,"targets":targets,"directory":self.repo.directory},"extra":extra})
     }
 }
 const MAX_COMMAND_BYTES: u64 = 50 * 1024 * 1024;
@@ -1038,8 +1063,18 @@ fn read_command(input: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     }
     Ok((!line.is_empty()).then_some(line))
 }
+fn build_identity() -> Value {
+    let mut identity: Value = serde_json::from_str(include_str!("../../../assets/Version.json"))
+        .expect("valid build identity");
+    identity["engine_version"] = json!(env!("CARGO_PKG_VERSION"));
+    identity
+}
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--version") {
+        println!("{}", build_identity());
+        return Ok(());
+    }
     let path = args
         .iter()
         .position(|v| v == "--data-dir")
@@ -1357,7 +1392,7 @@ mod tests {
                 .get("summary")
                 .is_some()
         );
-        engine.pending = Some(engine.state.clone());
+        engine.pending = Some((engine.state.clone(), None));
         engine.run(Command::CancelImport).unwrap();
         assert!(engine.pending.is_none());
         assert!(engine.run(Command::ConfirmImport).is_err());

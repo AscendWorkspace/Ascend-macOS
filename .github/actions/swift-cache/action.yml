@@ -11,7 +11,7 @@ runs:
         key=$( { xcodebuild -version; xcrun swiftc --version; xcrun --sdk macosx --show-sdk-path; xcrun --sdk macosx --show-sdk-build-version; printf '%s\n' "$GITHUB_WORKSPACE" "${ImageVersion:-}"; } | shasum -a 256 | cut -d ' ' -f 1)
         echo "key=$key" >> "$GITHUB_OUTPUT"
         echo "ASCEND_SWIFT_CACHE_ROOT=$GITHUB_WORKSPACE/.local/ci-swift-cache" >> "$GITHUB_ENV"
-    - uses: actions/cache@v4
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: .local/ci-swift-cache
         key: swift-modules-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.key }}-${{ github.job }}-${{ hashFiles('native/Sources/*.swift', 'native/tests/*.swift', 'native/NotificationSender/*.swift', 'scripts/icon.swift') }}

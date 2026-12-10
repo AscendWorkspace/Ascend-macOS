@@ -164,19 +164,92 @@ private final class WeakReference<T: AnyObject> {
       && saved.dependencies == [quest.id] && saved.status == "Paused"
       && saved.questSteps.map(\.title) == ["Read the chapter", "Practice"] && saved.questSteps.map(\.done) == [true, false],
       "The confirmed plan lost a quest editor field")
+    mark("actual AI service request policy")
+    RecoveryURLProtocol.status = 200
+    RecoveryURLProtocol.resetCapture()
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [RecoveryURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let service = AIService(transport: AITransport(session: session),
+      files: AIConversationFiles(directory: directory.appendingPathComponent("request-policy")),
+      initialProvider: .apiKey, contextSharing: true, writeCredential: { _, _ in },
+      readCredential: { $0 == "api-key" ? Data("isolated-test-key".utf8) : nil })
+    service.attach(to: store, workspace: store.aiWorkspace)
+    for _ in 0..<500 where service.loadingCredentials || service.loadingConversation || service.connecting {
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    let count = store.state?.quests.count
+    require(service.send("Explain how parallel prerequisites in my quests change what I can practice next.", store: store),
+      "Actual service did not accept the informational request")
+    for _ in 0..<500 where service.working { try await Task.sleep(nanoseconds: 10_000_000) }
+    guard let bytes = RecoveryURLProtocol.capturedBody(),
+          let wire = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { fail("Actual service never sent a request") }
+    require((wire["tools"] as? [[String: Any]])?.isEmpty == false, "Shipped context-enabled planner policy drifted from its wire test")
+    require(store.state?.quests.count == count && !service.hasProposal, "An informational response changed domain state")
+    await service.prepareToTerminate()
+  }
+
+  @MainActor private static func aiRecoveryTests(directory: URL) async throws {
+    mark("AI service recovery")
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [RecoveryURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let transport = AITransport(session: session)
+    let credentials = ChatGPTCredentials(clientID: "oaiapp_test", subject: "test-subject", email: "test@example.invalid",
+      accessToken: "expired-test-token", refreshToken: "test-refresh", idToken: "test-identity", expires: .distantPast,
+      scope: "chatgpt.tokens.use.direct")
+    let credentialData = try JSONEncoder().encode(credentials)
+    let files = AIConversationFiles(directory: directory.appendingPathComponent("AI-recovery"))
+    let workspace = AIWorkspace(scope: UUID(), revision: 0)
+    let key = AIConversationFiles.key(profile: workspace.scope, provider: "ChatGPT", account: credentials.clientID + "\n" + credentials.subject)
+    let original = AIConversation(messages: [AIMessage(role: "assistant", content: "Preserved history")], draft: "Recovered draft")
+    files.save(original, key: key)
+    await files.flush()
+    let originalURL = directory.appendingPathComponent("AI-recovery/" + key + ".json")
+    let validBytes = try Data(contentsOf: originalURL)
+    let brokenBytes = Data("{broken recoverable document".utf8)
+    try brokenBytes.write(to: originalURL)
+    let store = Store(startMonitoring: false)
+    defer { store.shutdown() }
+    let ai = AIService(transport: transport, files: files, initialProvider: .chatGPT, autoLoadModels: false,
+      writeCredential: { _, _ in }, readCredential: { $0 == "chatgpt" ? credentialData : nil })
+    for _ in 0..<500 where ai.loadingCredentials { try await Task.sleep(nanoseconds: 5_000_000) }
+    ai.attach(to: store, workspace: workspace)
+    for _ in 0..<500 where ai.loadingConversation { try await Task.sleep(nanoseconds: 5_000_000) }
+    require(ai.conversationLoadFailed, "Corrupt conversation was writable")
+    ai.draft = "Do not overwrite original"
+    await files.flush()
+    require(try Data(contentsOf: originalURL) == brokenBytes, "Failed load autosave overwrote original bytes")
+    try validBytes.write(to: originalURL)
+    ai.attach(to: store, workspace: workspace)
+    ai.retryConversation()
+    for _ in 0..<500 where ai.loadingConversation { try await Task.sleep(nanoseconds: 5_000_000) }
+    require(!ai.conversationLoadFailed && ai.messages.first?.content == "Preserved history", "Retry did not recover original history")
+    RecoveryURLProtocol.status = 503
+    ai.loadModels(force: true)
+    for _ in 0..<500 where ai.connecting { try await Task.sleep(nanoseconds: 5_000_000) }
+    require(ai.connected && ai.credentials?.refreshToken == "test-refresh", "Transient failure erased credentials")
+    RecoveryURLProtocol.status = 400
+    ai.loadModels(force: true)
+    for _ in 0..<500 where ai.connecting { try await Task.sleep(nanoseconds: 5_000_000) }
+    require(!ai.connected && ai.credentials?.clientID == credentials.clientID && ai.credentials?.subject == credentials.subject,
+      "Terminal OAuth failure did not preserve registration and request reconnect")
+    require(ai.messages.first?.content == "Preserved history" && FileManager.default.fileExists(atPath: originalURL.path), "Reconnect erased local history")
   }
 
   @MainActor static func run() async throws {
     mark("delayed Keychain")
     let allowRead = DispatchSemaphore(value: 0)
-    let ai = AIService { account in
+    let ai = AIService(readCredential: { account in
       precondition(!Thread.isMainThread, "Startup Keychain reads must not block drawing")
       if account == "chatgpt" {
         guard allowRead.wait(timeout: .now() + 5) == .success else { fail("Main thread blocked by Keychain") }
         throw CocoaError(.fileReadNoPermission)
       }
       return Data("test-key".utf8)
-    }
+    })
     require(ai.loadingCredentials, "AI should wait for the account snapshot")
     allowRead.signal()
     for _ in 0..<250 where ai.loadingCredentials { try await Task.sleep(nanoseconds: 20_000_000) }
@@ -316,6 +389,50 @@ private final class WeakReference<T: AnyObject> {
     presenceStore = nil
     try await waitReleased(releasedPresenceStore, "Presence callback retained the Store")
 
+    mark("journal drafts")
+    let profile = UUID()
+    let file = JournalDraftFile(directory: directory.path, profile: profile, entryID: nil)!
+    let editing = JournalDraftFile(directory: directory.path, profile: profile, entryID: UUID().uuidString)!
+    let otherProfile = JournalDraftFile(directory: directory.path, profile: UUID(), entryID: nil)!
+    try file.save("Личный черновик")
+    require(try file.load() == "Личный черновик", "Draft did not survive reopening")
+    require(try editing.load() == nil && otherProfile.load() == nil, "Draft leaked across profile/editor scope")
+    try file.clear(ifMatching: "old accepted text")
+    require(try file.load() != nil, "An older save erased a newer draft")
+    try file.clear(ifMatching: "Личный черновик")
+    require(try file.load() == nil, "Successful save did not clear its draft")
+
+    mark("accepted writes on exit")
+    let drainLog = directory.appendingPathComponent("drain.jsonl")
+    let drain = Store(engine: try EngineProcess(executableURL: python,
+      arguments: [fixture, "slow", drainLog.path]), startMonitoring: false)
+    var callbacks = 0
+    drain.send("tick")
+    for command in ["journal", "complete", "update_quest", "settings"] {
+      drain.send(command, ["text": "accepted input"]) { callbacks += 1 }
+    }
+    let drained = await withCheckedContinuation { continuation in
+      drain.prepareToTerminate { continuation.resume(returning: $0) }
+    }
+    require(drained && callbacks == 4, "Quit dropped an accepted mutation or callback")
+    let drainCommands = try String(contentsOf: drainLog).split(separator: "\n").map {
+      try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+    }.compactMap { $0["command"] as? String }
+    require(drainCommands == ["load", "tick", "journal", "complete", "update_quest", "settings"], "Quit reordered accepted operations")
+    mark("exit timeout cancels quit")
+    let delayed = Store(engine: try EngineProcess(executableURL: python,
+      arguments: [fixture, "very_slow", "-"], timeout: 10), startMonitoring: false)
+    var accepted = false
+    delayed.send("journal", ["text": "pending input"]) { accepted = true }
+    let allowedQuit = await withCheckedContinuation { continuation in
+      delayed.prepareToTerminate { continuation.resume(returning: $0) }
+    }
+    require(!allowedQuit, "Quit silently discarded pending input on deadline")
+    for _ in 0..<500 where !accepted { try await Task.sleep(nanoseconds: 10_000_000) }
+    require(accepted, "Cancelled Quit did not retain the accepted operation")
+    delayed.shutdown()
+    try await aiRecoveryTests(directory: directory)
+
     mark("exit")
     let exitLog = directory.appendingPathComponent("exit.jsonl")
     var exitStore: Store? = Store(
@@ -325,7 +442,10 @@ private final class WeakReference<T: AnyObject> {
     let releasedExitStore = WeakReference(exitStore)
     for index in 0..<10_000 { exitStore?.send("notes", ["text": "exit note \(index)"]) }
     await withCheckedContinuation { continuation in
-      exitStore?.prepareToTerminate { continuation.resume() }
+      exitStore?.prepareToTerminate { success in
+        require(success, "Termination cancelled unexpectedly")
+        continuation.resume()
+      }
     }
     let saved = try String(contentsOf: exitLog)
     require(saved.contains("exit note 9999"), "Termination lost the coalesced draft")
@@ -444,4 +564,46 @@ private final class WeakReference<T: AnyObject> {
       "Native stability OK: read/write timeouts, EOF, malformed/oversized frames, cancellation, 10k note edits, 10k coalesced presence signals, busy ordering, Store deallocation, bounded avatar reuse, bounded browser queries, fresh focus reports, scoped note edits, import draft invalidation"
     )
   }
+}
+
+private final class RecoveryURLProtocol: URLProtocol {
+  static var status = 400
+  private static let captureLock = NSLock()
+  private static var responseBody: Data?
+  static func resetCapture() { captureLock.lock(); defer { captureLock.unlock() }; responseBody = nil }
+  static func capturedBody() -> Data? { captureLock.lock(); defer { captureLock.unlock() }; return responseBody }
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    let isResponse = request.url!.path.hasSuffix("/responses")
+    if isResponse {
+      var body = request.httpBody
+      if body == nil, let input = request.httpBodyStream {
+        input.open(); defer { input.close() }
+        var data = Data(), bytes = [UInt8](repeating: 0, count: 4096)
+        while data.count <= 120_000 {
+          let count = input.read(&bytes, maxLength: bytes.count)
+          if count <= 0 { break }
+          data.append(contentsOf: bytes.prefix(count))
+        }
+        body = data
+      }
+      Self.captureLock.lock(); Self.responseBody = body; Self.captureLock.unlock()
+    }
+    let type = isResponse ? "text/event-stream" : "application/json"
+    let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: ["Content-Type":type])!
+    let data: Data
+    if Self.status == 200 && isResponse {
+      let event: [String: Any] = ["type":"response.completed", "response":["id":"test_response", "status":"completed", "output":[
+        ["id":"test_message", "type":"message", "role":"assistant", "content":[["type":"output_text", "text":"Dependencies determine the available parallel branches."]]]]]]
+      let json = try! JSONSerialization.data(withJSONObject: event)
+      data = Data("event: response.completed\ndata: ".utf8) + json + Data("\n\n".utf8)
+    } else if Self.status == 200 {
+      data = Data(#"{"data":[{"id":"gpt-6-luna"}]}"#.utf8)
+    } else { data = Data(#"{"error":"invalid_grant"}"#.utf8) }
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
 }

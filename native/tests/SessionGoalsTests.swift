@@ -112,8 +112,8 @@ import Foundation
         seconds: 60, reward_milli: 0, explanation: "", result: "", completed_quest: false)],
       plans: [], targets: [], checkins: [], journal: [], events: [], active: nil)
     func practice() -> DashboardPractice { DashboardPractice(state: state, summary: summary) }
-    precondition(practice().ordered.map(\.id) == ["habit", "done", "daily", "low"])
-    precondition(practice().timerQuest?.id == "habit")
+    precondition(practice().ordered.map(\.id) == ["done", "daily", "habit", "low"])
+    precondition(practice().timerQuest?.id == "daily")
     precondition(practice().secondsToday == 60 && practice().sessionsToday == 1)
     precondition(practice().savedSessions(state.quests[2]) == 1)
     state.quests.removeAll { $0.id == "habit" }
@@ -129,15 +129,23 @@ import Foundation
     precondition(DashboardTopSizing.orbDiameter(compact: false) == 270)
     precondition(DashboardTopSizing.orbLayoutHeight(compact: true) == 174)
     precondition(DashboardTopSizing.orbLayoutHeight(compact: false) == 226)
-    precondition(!DashboardTopSizing.isWide(1199) && DashboardTopSizing.isWide(1200))
+    precondition(!DashboardTopSizing.isWide(959) && DashboardTopSizing.isWide(960))
+    precondition(DashboardTopSizing.usesCompactTimer(699) && !DashboardTopSizing.usesCompactTimer(700))
+    precondition(!DashboardTopSizing.usesCompactTimer(959) && !DashboardTopSizing.usesCompactTimer(960))
+    precondition(DashboardTopSizing.timerWidth(960) == 700 && DashboardTopSizing.summaryWidth(960) == 240)
     precondition(!DashboardTopSizing.lowerIsWide(759) && DashboardTopSizing.lowerIsWide(760))
-    for width: CGFloat in [700, 760, 1199, 1200, 1440, 2000] {
+    for width: CGFloat in [699, 700, 760, 867, 868, 900, 959, 960, 961, 1000, 1186, 1187, 1199, 1200, 1440, 2000] {
       let timer = DashboardTopSizing.timerWidth(width)
       let summaryWidth = DashboardTopSizing.summaryWidth(width)
       if DashboardTopSizing.isWide(width) {
         let columns = DashboardTopSizing.columns(width, summaryBesideTimer: true)
         precondition(timer == columns.left && summaryWidth == columns.right)
-        precondition(abs(timer / (width - DashboardTopSizing.spacing) - 0.6) < 0.001)
+        precondition(timer >= DashboardTopSizing.minimumTimerWidth && summaryWidth >= DashboardTopSizing.minimumSummaryWidth)
+        precondition(!DashboardTopSizing.usesCompactTimer(width))
+        // Card inset (20 each side), full-size orb (270), and gap (20)
+        // leave the clock its full 340 pt text column at every wide width.
+        precondition(timer - 40 - DashboardTopSizing.orbDiameter(compact: false) - 20 >= 340)
+        if width >= 1187 { precondition(abs(timer / (width - DashboardTopSizing.spacing) - 0.6) < 0.001) }
         precondition(abs(timer + summaryWidth + DashboardTopSizing.spacing - width) < 0.001)
       } else {
         precondition(timer == width && summaryWidth == width)
@@ -150,6 +158,15 @@ import Foundation
     let wideColumns = DashboardTopSizing.columns(1200, summaryBesideTimer: true)
     precondition(wideColumns.left == 708 && wideColumns.right == 472)
     precondition(abs(DashboardTopSizing.timerWidth(1185, wide: true) + DashboardTopSizing.summaryWidth(1185, wide: true) + DashboardTopSizing.spacing - 1185) < 0.001)
+    for titles in [["Zebra", "alpha", "ALPHA"], ["Яблоко", "атом", "АТОМ"]] {
+      var orderedState = state
+      var candidates = [quest("z"), quest("b"), quest("a")]
+      for index in candidates.indices { candidates[index].title = titles[index] }
+      orderedState.quests = candidates
+      var orderedSummary = summary
+      orderedSummary.unlocked_quests = ["z", "b", "a"]
+      precondition(DashboardPractice(state: orderedState, summary: orderedSummary).ordered.map(\.id) == ["a", "b", "z"], "Alphabet/case/ID ties must be stable")
+    }
     print("Dashboard OK: default quest, completed/locked/paused filtering, active precedence, empty state, responsive widths")
   }
 

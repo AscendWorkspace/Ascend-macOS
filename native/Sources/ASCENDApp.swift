@@ -15,7 +15,7 @@ import SwiftUI
     guard let store = Self.store else { return .terminateNow }
     DispatchQueue.main.async {
       store.presence.end()
-      let finish = { store.prepareToTerminate { sender.reply(toApplicationShouldTerminate: true) } }
+      let finish = { store.prepareToTerminate { sender.reply(toApplicationShouldTerminate: $0) } }
       let flushAI: () -> Void = {
         Task { @MainActor in
           await Self.ai?.prepareToTerminate()
@@ -51,7 +51,9 @@ import SwiftUI
         .modifier(WorkspaceAppearance(scheme: colorScheme))
         .background(TrayInstallation { open in
           if delegate.tray == nil { delegate.tray = TrayController(store: store, openMain: open) }
+          delegate.tray?.updateIcon(colorScheme)
         })
+        .onChange(of: colorScheme) { delegate.tray?.updateIcon($0) }
         .toggleStyle(TrailingSwitchStyle())
         .onAppear {
           UserDefaults.standard.removeObject(forKey: "style")
@@ -155,6 +157,15 @@ private struct TrayInstallation: View {
       }
   }
 
+  func updateIcon(_ scheme: ColorScheme) {
+    let name = scheme == .dark ? "ASCEND-AppIcon" : "ASCEND-Light"
+    guard let url = Bundle.main.url(forResource: name, withExtension: "icns"),
+          let image = NSImage(contentsOf: url) else { return }
+    image.size = NSSize(width: 22, height: 22)
+    image.isTemplate = false
+    item.button?.image = image
+  }
+
   @objc private func toggle() {
     guard let button = item.button else { return }
     let motion = UserDefaults.standard.string(forKey: "motionEffects").flatMap(MotionPreference.init(rawValue:)) ?? .system
@@ -192,7 +203,7 @@ struct TrayMenu: View {
       }
       Divider()
       HStack {
-        Button("Open ASCEND", action: showMain)
+        Button("Open ASCEND", action: showMain).pointingHandCursor()
         Spacer()
         Menu {
           Button("New quest…") {
@@ -203,7 +214,7 @@ struct TrayMenu: View {
           Button("Quit ASCEND") { NSApp.terminate(nil) }
         } label: { Image(systemName: "ellipsis.circle") }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .accessibilityLabel("More options")
+        .accessibilityLabel("More options").pointingHandCursor()
       }.buttonStyle(.borderless)
     }
     .padding(16)
@@ -252,13 +263,13 @@ private struct TraySession: View {
         } label: {
           Label(L("Start"), systemImage: "play.fill")
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.borderedProminent).pointingHandCursor()
         .disabled(!store.available(quest) || !store.canStart)
       } else if store.state?.settings.onboarded == true {
         Button("New quest…") {
           store.newQuest()
           showMain()
-        }
+        }.pointingHandCursor()
       }
     }.disabled(store.busy || store.engineUnavailable || store.sheet != nil)
   }
@@ -382,13 +393,15 @@ struct GlassIconButton: View {
       .buttonStyle(.plain)
       .keyboardShortcut(shortcut)
       .help(title)
-      .accessibilityLabel(title)
+      .accessibilityLabel(title).pointingHandCursor()
     }
   }
 }
 
 @available(macOS 26, *)
 private struct LiquidWindowToolbar: View {
+  @AppStorage("motionEffects") private var motion = MotionPreference.system
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let tools: [WindowTool]
   var body: some View {
     if tools.isEmpty {
@@ -411,12 +424,14 @@ private struct LiquidWindowToolbar: View {
         }
       }
     }
-    .animation(.smooth(duration: 0.35), value: tools.map(\.id))
+    .animation(motion.allowsAnimation(systemReduced: reduceMotion) ? .smooth(duration: 0.35) : nil, value: tools.map(\.id))
   }
 }
 
 @available(macOS 26, *)
 struct LiquidGlassPlate<Content: View>: View {
+  @AppStorage("motionEffects") private var motion = MotionPreference.system
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   var circular: Bool
   var leadingPad: CGFloat = 28
   var trailingPad: CGFloat = 0
@@ -490,8 +505,8 @@ struct LiquidGlassPlate<Content: View>: View {
         if hypot(dx, dy) > 6 { dragged = true }
         touch = value.location
         if lift == 0 {
-          withAnimation(Self.liftOn) { lift = 1 }
-          withAnimation(.easeOut(duration: 0.12)) { highlight = 1 }
+          withAnimation(motion.allowsAnimation(systemReduced: reduceMotion) ? Self.liftOn : nil) { lift = 1 }
+          withAnimation(motion.allowsAnimation(systemReduced: reduceMotion) ? .easeOut(duration: 0.12) : nil) { highlight = 1 }
         } else if hypot(dx, dy) > 1 {
           var transaction = Transaction()
           transaction.disablesAnimations = true
@@ -504,11 +519,11 @@ struct LiquidGlassPlate<Content: View>: View {
         }
       }
       .onEnded { _ in
-        withAnimation(Self.liftOff) {
+        withAnimation(motion.allowsAnimation(systemReduced: reduceMotion) ? Self.liftOff : nil) {
           lift = 0
           stretch = .zero
         }
-        withAnimation(.easeInOut(duration: 0.22)) { highlight = 0 }
+        withAnimation(motion.allowsAnimation(systemReduced: reduceMotion) ? .easeInOut(duration: 0.22) : nil) { highlight = 0 }
         DispatchQueue.main.async { dragged = false }
       }
   }
@@ -551,7 +566,8 @@ private struct WindowToolButton: View {
   var circular = false
   private var disabled: Bool { tool == .deleteSkills && store.skillSelection.isEmpty }
   var body: some View {
-    Image(systemName: tool.symbol)
+    Button { if acceptClick { run() } } label: {
+      Image(systemName: tool.symbol)
       .font(.system(size: 15, weight: .medium))
       .foregroundStyle(AppChrome.controlInk(scheme: scheme))
       .frame(width: WorkspaceHeaderLayout.controlSize, height: WorkspaceHeaderLayout.controlSize)
@@ -559,9 +575,7 @@ private struct WindowToolButton: View {
       .padding(.trailing, trailing)
       .background(Color.primary.opacity(0.001))
       .contentShape(circular ? AnyShape(Circle()) : AnyShape(Rectangle()))
-      .onTapGesture {
-        if acceptClick, !disabled { run() }
-      }
+    }.buttonStyle(.plain).pointingHandCursor().disabled(disabled)
       .overlay(alignment: .topTrailing) {
         if tool == .settings, notifications.needsAttention {
           Image(systemName: "exclamationmark.circle.fill").font(.system(size: 9, weight: .semibold))
@@ -571,7 +585,6 @@ private struct WindowToolButton: View {
       .help(LocalizedStringKey(tool.help))
       .accessibilityAddTraits(.isButton)
       .accessibilityLabel(LocalizedStringKey(tool.help))
-      .accessibilityAction { if acceptClick, !disabled { run() } }
       .opacity(disabled ? 0.4 : 1)
       .allowsHitTesting(!disabled)
   }
@@ -590,6 +603,7 @@ private struct WindowToolButton: View {
 }
 
 private struct WorkspaceSearch: View {
+  @AppStorage("motionEffects") private var motion = MotionPreference.system
   let title: LocalizedStringKey
   @Binding var text: String
   @Binding var expanded: Bool
@@ -629,7 +643,7 @@ private struct WorkspaceSearch: View {
       }
       .buttonStyle(.plain)
       .help(actionTitle)
-      .accessibilityLabel(actionTitle)
+      .accessibilityLabel(actionTitle).pointingHandCursor()
     }
     .frame(width: expanded ? 260 : size, height: size, alignment: .trailing)
     .clipShape(Capsule())
@@ -650,7 +664,7 @@ private struct WorkspaceSearch: View {
         }
         .buttonStyle(.borderless)
         .accessibilityLabel("Clear search")
-        .help("Clear search")
+        .help("Clear search").pointingHandCursor()
       }
     }
     .font(.system(size: 13))
@@ -685,13 +699,14 @@ private struct WorkspaceSearch: View {
   }
 
   private func setExpanded(_ value: Bool) {
-    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) {
+    withAnimation(motion.allowsAnimation(systemReduced: reduceMotion) ? .easeInOut(duration: 0.28) : nil) {
       expanded = value
     }
   }
 }
 
 struct WorkspaceTabs: View {
+  @AppStorage("motionEffects") private var motion = MotionPreference.system
   let options: [(title: String, value: Int)]
   @Binding var selection: Int
   let label: String
@@ -713,7 +728,7 @@ struct WorkspaceTabs: View {
               .frame(width: width, height: WorkspaceHeaderLayout.controlSize - 8)
               .glassEffect(.regular, in: Capsule())
               .offset(x: CGFloat(index) * width)
-              .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.78),
+              .animation(motion.allowsAnimation(systemReduced: reduceMotion) ? .spring(response: 0.42, dampingFraction: 0.78) : nil,
                 value: selection)
               .allowsHitTesting(false)
 
@@ -739,7 +754,7 @@ struct WorkspaceTabs: View {
                 .buttonStyle(.plain)
                 .focused($focused, equals: option.value)
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityHint(option.value == attentionValue ? Text("Needs attention") : Text(""))
+                .accessibilityHint(option.value == attentionValue ? Text("Needs attention") : Text("")).pointingHandCursor()
               }
             }
             .zIndex(1)
@@ -784,6 +799,8 @@ struct RootView: View {
   @AppStorage("orb.tipIndex.v1") private var orbTipIndex = 0
   @State private var search = ""
   @State private var sheetViewportHeight: CGFloat = 760
+  @AppStorage("motionEffects") private var sheetMotion = MotionPreference.system
+  @Environment(\.accessibilityReduceMotion) private var reduceSheetMotion
   @State private var searchSubmission = UUID()
   @SceneStorage("journalFilter") private var journalTab = 0
   @SceneStorage("skillStatusFilter") private var skillFilter = 0
@@ -814,7 +831,10 @@ struct RootView: View {
       notifications.start(store: store)
     }
     .overlay(alignment: .top) {
-      PresenceWarningBanner(presence: store.presence).padding(.top, 56)
+      VStack {
+        PresenceWarningBanner(presence: store.presence)
+        if let warning = store.backupWarning { Label(L("Backup unavailable") + ": " + englishText(warning), systemImage: "exclamationmark.triangle").font(.caption).padding(8).background(.regularMaterial).textSelection(.enabled) }
+      }.padding(.top, 56)
     }
     .frame(minWidth: 860, minHeight: 620)
     .overlay {
@@ -839,16 +859,50 @@ struct RootView: View {
           .zIndex(10)
       }
     }
+    .environment(\.graphInputBlocked, orbPanelVisible || store.sheet != nil)
     .onChange(of: store.page) { _ in dismissOrbPanel() }
+    .onChange(of: orbPanelVisible) { store.inputOverlayPresented = $0 }
     .onChange(of: store.sheet != nil) { shown in if shown { dismissOrbPanel() } }
     .background(AppChrome.canvas(scheme: scheme).ignoresSafeArea())
     .modifier(WorkspaceWindowChrome())
     .onAppear { paintWindow() }
     .onChange(of: scheme) { _ in paintWindow() }
     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { sheetViewportHeight = $0 }
-    .sheet(item: $store.sheet) {
-      SheetView(sheet: $0, viewportHeight: sheetViewportHeight)
-        .environmentObject(store).environment(\.locale, locale)
+    .disabled(store.sheet != nil)
+    .allowsHitTesting(store.sheet == nil)
+    .accessibilityHidden(store.sheet != nil)
+    .overlay {
+      // Keep the transparent outside-click target separate from the animated dialog.
+      // The workspace remains disabled while a form is open, without a dimming scrim.
+      ZStack {
+        if store.sheet != nil {
+          Color.clear.contentShape(Rectangle())
+            .onTapGesture { store.sheet = nil }
+            .ignoresSafeArea()
+            .transition(.identity)
+        }
+        if let sheet = store.sheet {
+          let presentation = store.sheetGeneration
+          SheetView(sheet: sheet, viewportHeight: sheetViewportHeight)
+            .environmentObject(store).environment(\.locale, locale)
+            .environment(\.sheetPresentation, presentation)
+            .background(AppChrome.canvas(scheme: scheme))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .shadow(color: .black.opacity(0.2), radius: 24, y: 8)
+            .contentShape(Rectangle()).onTapGesture {}
+            .onExitCommand {
+              if store.sheetGeneration == presentation { store.sheet = nil }
+            }
+            // A fast reopen must not revive the previous form's state or save handler.
+            .id(presentation)
+            .transition(.opacity.combined(with: .offset(y: 8)))
+            .zIndex(Double(presentation) + 1)
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .allowsHitTesting(store.sheet != nil)
+      .animation(sheetMotion.allowsAnimation(systemReduced: reduceSheetMotion)
+        ? .easeInOut(duration: 0.22) : nil, value: store.sheetGeneration)
     }
     .alert(
       L("Unable to complete the action"),
@@ -975,16 +1029,19 @@ struct RootView: View {
 
   private func controls(for page: Page) -> WorkspaceControls {
     WorkspaceControls(
-      goBack: page == .settings || page == .skillTree ? { goBack() } : nil)
+      goBack: page == .settings || page == .skillTree || ([.skills, .quests].contains(page) && !store.libraryHistory.isEmpty) ? { goBack() } : nil)
   }
 
   private func paintWindow() {
+    if let url = Bundle.main.url(forResource: scheme == .dark ? "ASCEND-AppIcon" : "ASCEND-Light", withExtension: "icns"),
+       let icon = NSImage(contentsOf: url) { NSApp.applicationIconImage = icon }
     for window in NSApp.windows where window.title == "ASCEND" {
       window.backgroundColor = AppChrome.windowBackground(scheme: scheme)
     }
   }
   private func goBack() {
-    if store.page == .skillTree {
+    if [.skills, .quests].contains(store.page), !store.libraryHistory.isEmpty { store.libraryBack() }
+    else if store.page == .skillTree {
       if store.questTreeSkill != nil { store.questTreeSkill = nil } else { store.navigate(.skills) }
     } else {
       store.closeSettings()
@@ -1130,7 +1187,7 @@ struct OrbSnapPanel: View {
             .contentShape(OrbLiquidShape(age: age, press: press, animated: animated, half: forward))
         }
         .buttonStyle(OrbTipPressStyle(pressed: $cardPressed))
-        .accessibilityHidden(true)
+        .accessibilityHidden(true).pointingHandCursor()
       }
     }
   }
@@ -1356,7 +1413,7 @@ private struct OrbTipArrow: View {
       do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
       guard !Task.isCancelled else { return }
       withAnimation(.easeInOut(duration: 0.17)) { displacement = 0 }
-    }
+    }.pointingHandCursor()
   }
 }
 
@@ -1371,7 +1428,7 @@ struct WorkspaceControls: View {
         Button(action: goBack) { Image(systemName: "chevron.left").frame(width: 30, height: 30) }
           .buttonStyle(.borderless)
           .help("Back")
-          .accessibilityLabel("Back")
+          .accessibilityLabel("Back").pointingHandCursor()
       }
     }
   }
@@ -1504,7 +1561,14 @@ struct OnboardingView: View {
     let _ = locale
     ZStack {
       AppChrome.canvas(scheme: scheme)
-      Group {
+      VStack(spacing: 20) {
+        HStack(spacing: 10) {
+          ForEach(1...3, id: \.self) { index in
+            Text("\(index)").font(.system(size: 12, weight: .semibold)).frame(width: 28, height: 28)
+              .background(Color.primary.opacity(index == step ? 0.12 : 0.04), in: Circle())
+              .foregroundStyle(index == step ? Color.primary : Color.secondary)
+          }
+        }.accessibilityElement(children: .ignore).accessibilityLabel(Text(L("Step %d of 3", step)))
         if step == 1 {
           profileStep
         } else if step == 2 {
@@ -1533,36 +1597,35 @@ struct OnboardingView: View {
         VStack(spacing: 8) {
           Button(action: pickPhoto) {
             ZStack(alignment: .bottomTrailing) {
-              ProfileAvatar(encodedImage: avatar, size: 88)
+              ProfileAvatar(encodedImage: avatar, name: name, size: 88)
               Image(systemName: "camera.fill")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.black)
+                .foregroundStyle(AppChrome.controlInk(scheme: scheme))
                 .frame(width: 26, height: 26)
-                .background(.white, in: Circle())
-                .overlay(Circle().strokeBorder(.black.opacity(0.16)))
+                .background(AppChrome.sessionSurface(scheme: scheme), in: Circle())
+                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12)))
                 .offset(x: 4, y: 4)
             }
           }
           .buttonStyle(.plain)
-          .accessibilityLabel("Profile photo")
+          .accessibilityLabel("Profile photo").pointingHandCursor()
           HintButton(text: "Photo is optional")
           if avatar != nil {
             Button("Remove photo") { avatar = nil }
               .buttonStyle(.borderless)
               .font(.system(size: 12))
-              .foregroundStyle(.secondary)
+              .foregroundStyle(.secondary).pointingHandCursor()
           }
         }
         TextField("Your name", text: $name)
-          .textFieldStyle(.roundedBorder)
-          .controlSize(.large)
+          .textFieldStyle(.plain).padding(12).modifier(WorkspaceInputChrome())
           .accessibilityLabel("Name")
           .onSubmit { if !trimmedName.isEmpty { step = 2 } }
         HStack {
           Spacer()
-          Button("Continue") { step = 2 }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
+          Button { step = 2 } label: { Text("Continue").modifier(WorkspaceActionLabel()) }
+            .buttonStyle(DashboardOutlineButton())
+            .controlSize(.large).pointingHandCursor()
             .disabled(trimmedName.isEmpty)
             .keyboardShortcut(.defaultAction)
         }
@@ -1579,11 +1642,11 @@ struct OnboardingView: View {
         ThemeChooser()
         HStack {
           Button("Back") { step = 1 }
-            .buttonStyle(.borderless)
+            .buttonStyle(.borderless).pointingHandCursor()
           Spacer()
-          Button("Continue") { step = 3 }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
+          Button { step = 3 } label: { Text("Continue").modifier(WorkspaceActionLabel()) }
+            .buttonStyle(DashboardOutlineButton())
+            .controlSize(.large).pointingHandCursor()
             .disabled(trimmedName.isEmpty || store.busy)
             .keyboardShortcut(.defaultAction)
         }
@@ -1606,11 +1669,11 @@ struct OnboardingView: View {
           Text("Use unique names, up to 100 characters each.").font(.system(size: 11)).foregroundStyle(AppStyle.amber)
         }
         HStack {
-          Button("Back") { step = 2 }.buttonStyle(.borderless)
+          Button("Back") { step = 2 }.buttonStyle(.borderless).pointingHandCursor()
           Spacer()
-          Button("Set up later") { finish(withRoutine: false) }.disabled(store.busy)
-          Button("Get started") { finish(withRoutine: true) }
-            .buttonStyle(.borderedProminent).controlSize(.large)
+          Button("Set up later") { finish(withRoutine: false) }.pointingHandCursor().disabled(store.busy)
+          Button { finish(withRoutine: true) } label: { Text("Get started").modifier(WorkspaceActionLabel()) }
+            .buttonStyle(DashboardOutlineButton()).controlSize(.large).pointingHandCursor()
             .disabled(!RoutineDraft.valid(routineRows) || store.busy).keyboardShortcut(.defaultAction)
         }
       }.disabled(store.busy)
@@ -1644,14 +1707,14 @@ private struct OnboardingPanel<Content: View>: View {
   var width: CGFloat
   @ViewBuilder var content: () -> Content
   private var fill: Color {
-    return scheme == .dark ? Color(white: 0.18) : Color.white
+    return AppChrome.sessionSurface(scheme: scheme)
   }
   var body: some View {
     content()
       .padding(28)
       .frame(width: width)
       .background {
-        RoundedRectangle(cornerRadius: 28, style: .continuous)
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
           .fill(fill)
       }
   }

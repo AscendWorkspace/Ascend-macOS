@@ -48,6 +48,8 @@ private struct CanvasSelection: ViewModifier {
 }
 
 private struct LibrarySplit<ListContent: View, Detail: View>: View {
+  @Environment(\.accessibilityReduceMotion) private var reduced
+  @AppStorage("motionEffects") private var motion = MotionPreference.system
   @Binding var preferredWidth: Double
   @ViewBuilder let list: () -> ListContent
   @ViewBuilder let detail: () -> Detail
@@ -92,8 +94,9 @@ private struct LibrarySplit<ListContent: View, Detail: View>: View {
       .frame(width: gap)
       .frame(maxHeight: .infinity)
       .overlay {
-        Capsule().fill(Color.primary.opacity(hovered || dragging ? 0.32 : 0.14))
+        Capsule().fill(Color.primary.opacity(hovered || dragging ? 0.32 : 0))
           .frame(width: 2, height: 28)
+          .animation(motion.allowsAnimation(systemReduced: reduced) ? .easeOut(duration: 0.15) : nil, value: hovered || dragging)
       }
       .contentShape(Rectangle())
       .onHover { inside in
@@ -155,19 +158,22 @@ private struct LibraryHeader: View {
   let toolbar: AnyView
   var editLabel: LocalizedStringKey? = nil
   var edit: (() -> Void)? = nil
+  var locked = false
   var trailingInset: CGFloat = WorkspaceHeaderLayout.sideInset
   var body: some View {
     HStack(spacing: 10) {
+      if !store.libraryHistory.isEmpty { WorkspaceControls(goBack: { store.libraryBack() }) }
       Text(verbatim: title)
         .font(.system(size: 27, weight: .semibold))
         .lineLimit(1).minimumScaleFactor(0.65)
         .accessibilityAddTraits(.isHeader)
+      if locked { Image(systemName: "lock.fill").font(.system(size: 15)).foregroundStyle(.secondary).help("Locked").accessibilityLabel("Locked") }
       if let editLabel, let edit {
         Button(action: edit) {
           Image(systemName: "pencil").font(.system(size: 15, weight: .medium))
             .frame(width: 30, height: 30)
         }
-        .buttonStyle(.borderless).disabled(store.busy)
+        .buttonStyle(.borderless).pointingHandCursor().disabled(store.busy)
         .help(editLabel).accessibilityLabel(editLabel)
       }
       Spacer(minLength: 4)
@@ -290,7 +296,7 @@ struct CharacterView: View {
   private var profile: some View {
     DashboardCard {
       HStack(spacing: 14) {
-        ProfileAvatar(encodedImage: state.settings.avatar, size: 64, circular: true)
+        ProfileAvatar(encodedImage: state.settings.avatar, name: state.settings.name, size: 64, circular: true)
           .accessibilityHidden(true)
         VStack(alignment: .leading, spacing: 6) {
           Text(verbatim: state.settings.name)
@@ -525,7 +531,7 @@ struct MilestonesSheet: View {
           .buttonStyle(.borderedProminent)
           .controlSize(.large)
           .keyboardShortcut(.defaultAction)
-          .keyboardShortcut(.cancelAction)
+          .keyboardShortcut(.cancelAction).pointingHandCursor()
       }
     }
     .padding(26)
@@ -567,7 +573,9 @@ struct SkillsView: View {
     let visibleSkills = filter == 2 ? state.skills : state.skills.filter { closed.contains($0.id) == (filter == 1) }
     let questsBySkill = Dictionary(grouping: state.quests, by: \.skill_id)
     skillsSplit(visibleSkills, questsBySkill: questsBySkill)
-    .onAppear { selected = visibleSkills.first?.id }
+    .onAppear { revealSkill(fallback: visibleSkills.first?.id) }
+    .onChange(of: store.libraryNavigationID) { _ in revealSkill(fallback: visibleSkills.first?.id) }
+    .onChange(of: selected) { store.librarySkillID = $0 }
     .onChange(of: visibleSkills.map(\.id)) { ids in
       if selected == nil || !ids.contains(selected ?? "") { selected = ids.first }
     }
@@ -583,6 +591,12 @@ struct SkillsView: View {
           ? L("The selected skills and their quests, sessions, and weekly goals will be removed.")
           : L("The skill and its quests, sessions, and weekly goals will be removed."))
     }
+  }
+  private func revealSkill(fallback: String?) {
+    if let id = store.librarySkillID, state.skills.contains(where: { $0.id == id }) {
+      if filter != 2 && state.closedSkillIDs.contains(id) != (filter == 1) { filter = 2 }; selected = id
+    }
+    else { selected = fallback }
   }
   private func skillsSplit(_ visibleSkills: [Skill], questsBySkill: [String: [Quest]]) -> some View {
     LibrarySplit(preferredWidth: $listWidth) {
@@ -612,14 +626,14 @@ struct SkillsView: View {
   }
 
   private func skillDetail(_ skill: Skill) -> some View {
-    let quests = state.quests.filter { $0.skill_id == skill.id }
-    let completed = quests.filter { $0.status == "Completed" }.count
+    let quests = state.quests.filter { $0.skill_id == skill.id && $0.status != "Cancelled" && $0.status != "Missed" }
+    let completed = quests.filter { state.questFulfilled($0) }.count
     let sessions = Array(state.sessions.filter { $0.skill_id == skill.id }.reversed())
     let showAllPractice = expandedPractice.contains(skill.id)
     let visibleSessions = showAllPractice ? sessions : Array(sessions.prefix(3))
     return VStack(alignment: .leading, spacing: LibraryLayout.headerSpacing) {
       LibraryHeader(title: skill.displayTitle, toolbar: toolbar,
-                    editLabel: "Edit skill", edit: { store.sheet = .editSkill(skill.id) })
+                    editLabel: "Edit skill", edit: { store.sheet = .editSkill(skill.id) }, locked: !summary.unlocked_skills.contains(skill.id))
       WorkspaceScrollView {
         VStack(alignment: .leading, spacing: 24) {
           DashboardCard(inset: 20) {
@@ -632,15 +646,15 @@ struct SkillsView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
           }
-          if !summary.unlocked_skills.contains(skill.id) {
-            StatusPill(title: "Locked", color: .secondary, symbol: "lock.fill")
-          } else if state.skillClosed(skill) {
+          if state.skillClosed(skill) {
             StatusPill(title: "Closed", color: AppStyle.mint)
           }
           if !skill.prerequisites.isEmpty {
-            Label(skill.prerequisites.map { state.skill($0) }.joined(separator: ", "),
-                  systemImage: "arrow.turn.down.right")
-              .font(.system(size: 12)).foregroundStyle(.secondary)
+            ObjectReferences(ids: skill.prerequisites) { id in
+              state.skills.first { $0.id == id }?.displayTitle
+            } open: { id in
+              store.openSkill(id)
+            }
           }
           skillApplications(skill)
           if !quests.isEmpty {
@@ -660,7 +674,7 @@ struct SkillsView: View {
                 Text("Verify mastery…").font(.system(size: 12, weight: .medium))
                   .padding(.horizontal, 10).padding(.vertical, 6)
               }
-              .buttonStyle(DashboardOutlineButton())
+              .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
               .disabled(!state.canVerifySkill(skill.id, summary: summary))
             }
           } content: {
@@ -715,7 +729,7 @@ struct SkillsView: View {
                   .font(.system(size: 12, weight: .medium))
                   .padding(.horizontal, 10).padding(.vertical, 6)
                 }
-                .buttonStyle(DashboardOutlineButton())
+                .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
               }
             }
           }
@@ -753,7 +767,7 @@ struct SkillsView: View {
         }
       }
       if !skill.restrictsFocus {
-        Text(FocusList.summary(skill)).font(.system(size: 12)).foregroundStyle(.secondary)
+        if skill.restrictsFocus { Text(FocusList.summary(skill)).font(.system(size: 12)).foregroundStyle(.secondary) }
       }
     }
   }
@@ -803,7 +817,7 @@ struct SkillsView: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(open ? .isSelected : [])
+        .accessibilityAddTraits(open ? .isSelected : []).pointingHandCursor()
         if !quests.isEmpty {
           Button {
             if expanded.contains(skill.id) {
@@ -819,10 +833,18 @@ struct SkillsView: View {
           }
           .buttonStyle(.plain)
           .foregroundStyle(rowSecondary)
-          .accessibilityLabel("Quests")
+          .accessibilityLabel("Quests").pointingHandCursor()
         }
       }
       .modifier(CanvasSelection(selected: open))
+      .contextMenu {
+        Button("Edit") { store.sheet = .editSkill(skill.id) }
+        Button("Delete", role: .destructive) {
+          if !store.skillEditing { store.skillSelection = [skill.id] }
+          else { store.skillSelection.insert(skill.id) }
+          store.confirmSkillDelete = true
+        }
+      }.disabled(store.busy)
       if shown {
         if quests.isEmpty {
           Text("No quests yet")
@@ -833,7 +855,8 @@ struct SkillsView: View {
         } else {
           ForEach(quests) { quest in
             let icon = QuestStatusIcon(quest, today: summary.today)
-            HStack(spacing: 8) {
+            Button { store.openQuest(quest.id) } label: {
+              HStack(spacing: 8) {
               Image(systemName: icon?.rawValue ?? "circle")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(icon?.color ?? Color.secondary)
@@ -841,10 +864,9 @@ struct SkillsView: View {
                 .accessibilityHidden(true)
               Text(quest.title).font(.system(size: 12)).lineLimit(2)
                 .accessibilityValue(Text(verbatim: icon == .missed ? L("Missed") : quest.statusName))
-            }
-            .padding(.leading, 32)
-            .padding(.vertical, 3)
-            .frame(maxWidth: .infinity, alignment: .leading)
+              }.padding(.leading, 32).padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(ReferenceButtonStyle()).pointingHandCursor()
           }
         }
       }
@@ -873,10 +895,18 @@ struct QuestsView: View {
     let _ = locale
     let visibleQuests = quests
     questSplit(visibleQuests)
-    .onAppear { if selected == nil { selected = visibleQuests.first?.id } }
+    .onAppear { revealQuest(fallback: visibleQuests.first?.id) }
+    .onChange(of: store.libraryNavigationID) { _ in revealQuest(fallback: visibleQuests.first?.id) }
+    .onChange(of: selected) { store.libraryQuestID = $0 }
     .onChange(of: visibleQuests.map(\.id)) { ids in
       if selected == nil || !ids.contains(selected ?? "") { selected = ids.first }
     }
+  }
+  private func revealQuest(fallback: String?) {
+    if let id = store.libraryQuestID, state.quest(id) != nil {
+      if !quests.contains(where: { $0.id == id }) { search = ""; filter = 2 }; selected = id
+    }
+    else { selected = fallback }
   }
   private func questSplit(_ quests: [Quest]) -> some View {
     let practice = QuestPractice.totals(state.sessions)
@@ -918,7 +948,7 @@ struct QuestsView: View {
     let unlocked = summary.unlocked_quests.contains(quest.id)
     return VStack(alignment: .leading, spacing: LibraryLayout.headerSpacing) {
       LibraryHeader(title: quest.title, toolbar: toolbar,
-                    editLabel: "Edit quest", edit: { store.sheet = .editQuest(quest.id) })
+                    editLabel: "Edit quest", edit: { store.sheet = .editQuest(quest.id) }, locked: !unlocked)
       WorkspaceScrollView {
         VStack(alignment: .leading, spacing: 24) {
           DashboardCard(inset: 20) {
@@ -957,12 +987,7 @@ struct QuestsView: View {
             }
           }
           RowDivider()
-          LibrarySection(title: "Steps") {
-            Text("\(quest.questSteps.filter { $0.done }.count) / \(quest.questSteps.count)")
-              .font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
-          } content: {
-            QuestStepsEditor(quest: quest, showsHeading: false).id(quest.id)
-          }
+          CollapsibleQuestSteps(quest: quest).id(quest.id)
           RowDivider()
           LibrarySection(title: "Depends on") {
             QuestDependenciesButton(quest: quest, dashboardStyle: true).font(.system(size: 12))
@@ -971,14 +996,10 @@ struct QuestsView: View {
               Text("No quest prerequisites").font(.system(size: 13)).foregroundStyle(.secondary)
                 .padding(.vertical, 8)
             } else {
-              ForEach(quest.dependencies, id: \.self) { id in
-                if id != quest.dependencies.first { RowDivider() }
-                Label {
-                  Text(verbatim: state.quest(id)?.title ?? L("Missing prerequisite"))
-                    .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                  Image(systemName: "arrow.turn.down.right").font(.system(size: 12)).foregroundStyle(.secondary)
-                }.padding(.vertical, 4)
+              ObjectReferences(ids: quest.dependencies) { id in
+                state.quest(id)?.title
+              } open: { id in
+                store.openQuest(id)
               }
             }
           }
@@ -991,9 +1012,7 @@ struct QuestsView: View {
   }
 
   @ViewBuilder private func questMetadata(_ quest: Quest, unlocked: Bool) -> some View {
-    StatusPill(title: unlocked ? quest.statusName : "Locked",
-               color: unlocked ? questStatusColor(quest) : .secondary,
-               symbol: unlocked ? nil : "lock.fill")
+    StatusPill(title: quest.statusName, color: questStatusColor(quest))
     Label(state.skill(quest.skill_id), systemImage: "circle.hexagongrid")
       .font(.system(size: 12)).foregroundStyle(.secondary)
     Label(quest.kindName, systemImage: "repeat")
@@ -1009,11 +1028,11 @@ struct QuestsView: View {
       Button { store.startSession(quest.id) } label: {
         Label("Start session", systemImage: "play.fill").font(.system(size: 12, weight: .medium))
           .padding(.horizontal, 12).padding(.vertical, 8)
-      }.buttonStyle(DashboardOutlineButton()).disabled(!store.canStart)
+      }.buttonStyle(DashboardOutlineButton()).pointingHandCursor().disabled(!store.canStart)
       if !store.strictLogging {
         Button { store.finish(quest) } label: {
           Text("Log time…").font(.system(size: 12)).padding(.horizontal, 10).padding(.vertical, 8)
-        }.buttonStyle(DashboardOutlineButton()).disabled(!store.canStart)
+        }.buttonStyle(DashboardOutlineButton()).pointingHandCursor().disabled(!store.canStart)
       }
     }
   }
@@ -1064,7 +1083,7 @@ struct QuestsView: View {
       .modifier(CanvasSelection(selected: chosen))
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.plain).pointingHandCursor()
     .contextMenu { questContextActions(quest) }
     .accessibilityValue(Text(verbatim: icon == .missed ? L("Missed") : quest.statusName))
     .accessibilityAddTraits(chosen ? .isSelected : [])
@@ -1124,7 +1143,7 @@ struct BalanceView: View {
             Label("Add weekly goal", systemImage: "plus")
               .font(.system(size: 12, weight: .medium))
               .padding(.horizontal, 10).padding(.vertical, 6)
-          }.buttonStyle(DashboardOutlineButton())
+          }.buttonStyle(DashboardOutlineButton()).pointingHandCursor()
         }
       } content: {
         if targets.isEmpty {
@@ -1141,7 +1160,7 @@ struct BalanceView: View {
           Button { store.sheet = .checkin } label: {
             Text("Check in").font(.system(size: 12, weight: .medium))
               .padding(.horizontal, 10).padding(.vertical, 6)
-          }.buttonStyle(DashboardOutlineButton())
+          }.buttonStyle(DashboardOutlineButton()).pointingHandCursor()
         }
       } content: {
         if let check = state.checkins.first(where: { $0.day == summary.today }) {
@@ -1461,7 +1480,7 @@ struct AnalyticsView: View {
           } label: {
             Image(systemName: "chevron.left")
           }
-          .buttonStyle(.borderless)
+          .buttonStyle(.borderless).pointingHandCursor()
           .disabled(!canGoOlder)
           .help("Previous period")
           .accessibilityLabel(Text("Previous period"))
@@ -1473,7 +1492,7 @@ struct AnalyticsView: View {
           } label: {
             Image(systemName: "chevron.right")
           }
-          .buttonStyle(.borderless)
+          .buttonStyle(.borderless).pointingHandCursor()
           .disabled(page == 0)
           .help("Next period")
           .accessibilityLabel(Text("Next period"))
@@ -1558,6 +1577,7 @@ struct AnalyticsView: View {
 
 struct JournalView: View {
   @State private var confirmClearActivity = false
+  @State private var deletingEntry: String?
   @Environment(\.locale) private var locale
   @EnvironmentObject private var store: Store
   let state: GameState
@@ -1606,18 +1626,27 @@ struct JournalView: View {
           Button { store.sheet = .journal } label: {
             Label("New entry", systemImage: "plus").font(.system(size: 12, weight: .medium))
               .padding(.horizontal, 10).padding(.vertical, 6)
-          }.buttonStyle(DashboardOutlineButton())
+          }.buttonStyle(DashboardOutlineButton()).pointingHandCursor()
         } else {
           Button(role: .destructive) { confirmClearActivity = true } label: {
             Label("Clear activity", systemImage: "trash").font(.system(size: 12, weight: .medium))
               .padding(.horizontal, 10).padding(.vertical, 6)
-          }.buttonStyle(DashboardOutlineButton()).foregroundStyle(.red)
+          }.buttonStyle(DashboardOutlineButton()).foregroundStyle(.red).pointingHandCursor()
             .disabled(state.events.isEmpty || store.busy)
         }
       } content: {
         if tab == 0 { journalEntries } else { activity(events) }
       }
     }.tint(.primary)
+      .onAppear { store.journalTab = tab }
+      .onChange(of: tab) { store.journalTab = $0 }
+      .confirmationDialog("Delete journal entry?", isPresented: Binding(get: { deletingEntry != nil }, set: { if !$0 { deletingEntry = nil } }), titleVisibility: .visible) {
+        Button("Cancel", role: .cancel) { deletingEntry = nil }
+        Button("Delete", role: .destructive) {
+          if let id = deletingEntry { store.send("delete_journal", ["id": id]) }
+          deletingEntry = nil
+        }
+      }
       .alert("Clear all activity?", isPresented: $confirmClearActivity) {
         Button("Cancel", role: .cancel) {}
         Button("Clear activity", role: .destructive) { store.send("clear_activity") }
@@ -1640,7 +1669,9 @@ struct JournalView: View {
           Text(dateText(group.day)).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
             .accessibilityAddTraits(.isHeader)
           ForEach(group.entries) { entry in
-            Text(entry.text).font(.system(size: 14)).lineSpacing(5).textSelection(.enabled)
+            JournalEntryText(text: entry.text,
+              edit: { if !store.busy { store.sheet = .editJournal(entry.id) } },
+              delete: { if !store.busy { deletingEntry = entry.id } })
               .frame(maxWidth: .infinity, alignment: .leading)
           }
         }
@@ -1693,4 +1724,177 @@ private let chartDayFormatter: DateFormatter = {
 }()
 func chartDate(_ value: String) -> Date {
   chartDayFormatter.date(from: String(value.prefix(10))) ?? .distantPast
+}
+
+struct ReferenceButtonStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label.modifier(ReferenceFeedback(pressed: configuration.isPressed))
+  }
+}
+private struct ReferenceFeedback: ViewModifier {
+  let pressed: Bool
+  @State private var hovered = false
+  func body(content: Content) -> some View {
+    content.foregroundStyle(hovered || pressed ? Color.primary : Color.secondary)
+      .background(Color.primary.opacity(pressed ? 0.09 : hovered ? 0.04 : 0), in: RoundedRectangle(cornerRadius: 5))
+      .onHover { hovered = $0 }
+  }
+}
+// One arrow for the entire list. Keep every reference a real Button, and
+// keep its trailing comma with it when the available width forces a wrap.
+private struct ObjectReferences: View {
+  let ids: [String]
+  let title: (String) -> String?
+  let open: (String) -> Void
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 6) {
+      Image(systemName: "arrow.turn.down.right")
+        .font(.system(size: 13)).foregroundStyle(.secondary)
+        .padding(.top, 2).accessibilityHidden(true)
+      ReferenceFlowLayout {
+        ForEach(Array(ids.enumerated()), id: \.element) { offset, id in
+          let name = title(id)
+          HStack(alignment: .firstTextBaseline, spacing: 0) {
+            ObjectReference(title: name ?? L("Missing prerequisite"), enabled: name != nil) {
+              open(id)
+            }
+            if offset < ids.count - 1 {
+              Text(verbatim: ",").font(.system(size: 13)).foregroundStyle(.secondary)
+                .fixedSize().accessibilityHidden(true)
+            }
+          }
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+private struct ReferenceFlowLayout: Layout {
+  private let horizontalSpacing: CGFloat = 4
+  private let verticalSpacing: CGFloat = 5
+
+  private func arrangement(width: CGFloat, subviews: Subviews) -> (size: CGSize, frames: [CGRect]) {
+    var frames: [CGRect] = []
+    var x: CGFloat = 0
+    var y: CGFloat = 0
+    var lineHeight: CGFloat = 0
+    var usedWidth: CGFloat = 0
+    for subview in subviews {
+      let ideal = subview.sizeThatFits(.unspecified)
+      let itemWidth = min(ideal.width, width)
+      let size = subview.sizeThatFits(ProposedViewSize(width: itemWidth, height: nil))
+      if x > 0 && x + size.width > width {
+        x = 0
+        y += lineHeight + verticalSpacing
+        lineHeight = 0
+      }
+      frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+      usedWidth = max(usedWidth, x + size.width)
+      x += size.width + horizontalSpacing
+      lineHeight = max(lineHeight, size.height)
+    }
+    return (CGSize(width: usedWidth, height: y + lineHeight), frames)
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let width = max(1, proposal.width ?? .greatestFiniteMagnitude)
+    return arrangement(width: width, subviews: subviews).size
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let frames = arrangement(width: max(1, bounds.width), subviews: subviews).frames
+    for (subview, frame) in zip(subviews, frames) {
+      subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                    anchor: .topLeading, proposal: ProposedViewSize(width: frame.width, height: frame.height))
+    }
+  }
+}
+
+private struct ObjectReference: View {
+  let title: String
+  var enabled = true
+  let action: () -> Void
+  var body: some View {
+    Button(action: action) {
+      Text(verbatim: title).fixedSize(horizontal: false, vertical: true)
+        .font(.system(size: 13)).contentShape(Rectangle())
+    }.buttonStyle(ReferenceButtonStyle()).pointingHandCursor().disabled(!enabled)
+  }
+}
+struct CollapsibleQuestSteps: View {
+  let quest: Quest
+  @State private var expanded = true
+  @Environment(\.accessibilityReduceMotion) private var reduced
+  @AppStorage("motionEffects") private var motion = MotionPreference.system
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      Button {
+        withAnimation(motion.allowsAnimation(systemReduced: reduced) ? .easeInOut(duration: 0.18) : nil) { expanded.toggle() }
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: "chevron.right").rotationEffect(.degrees(expanded ? 90 : 0))
+          Text("Steps").font(.system(size: 17, weight: .semibold))
+          Spacer()
+          Text("\(quest.questSteps.filter { $0.done }.count) / \(quest.questSteps.count)").monospacedDigit().foregroundStyle(.secondary)
+        }.contentShape(Rectangle())
+      }.buttonStyle(.plain).accessibilityValue(expanded ? "Expanded" : "Collapsed").pointingHandCursor()
+      // Retain the editor while collapsed, including a step being typed.
+      QuestStepsEditor(quest: quest, showsHeading: false)
+        .frame(height: expanded ? nil : 0, alignment: .top).clipped()
+        .opacity(expanded ? 1 : 0).allowsHitTesting(expanded).accessibilityHidden(!expanded)
+    }
+  }
+}
+
+private struct JournalEntryText: NSViewRepresentable {
+  let text: String
+  let edit: () -> Void
+  let delete: () -> Void
+  func makeNSView(context: Context) -> JournalTextView {
+    let view = JournalTextView()
+    view.isEditable = false
+    view.isSelectable = true
+    view.isRichText = false
+    view.drawsBackground = false
+    view.textContainerInset = .zero
+    view.textContainer?.lineFragmentPadding = 0
+    view.isHorizontallyResizable = false
+    view.isVerticallyResizable = true
+    view.textContainer?.widthTracksTextView = true
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineSpacing = 5
+    view.defaultParagraphStyle = paragraph
+    view.font = .systemFont(ofSize: 14)
+    view.textColor = .labelColor
+    return view
+  }
+  func updateNSView(_ view: JournalTextView, context: Context) {
+    if view.string != text { view.string = text }
+    view.editEntry = edit
+    view.deleteEntry = delete
+  }
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView view: JournalTextView, context: Context) -> CGSize? {
+    guard let width = proposal.width, width > 0, let container = view.textContainer, let manager = view.layoutManager else { return nil }
+    container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+    manager.ensureLayout(for: container)
+    return CGSize(width: width, height: max(22, ceil(manager.usedRect(for: container).height)))
+  }
+}
+private final class JournalTextView: NSTextView {
+  var editEntry: () -> Void = {}
+  var deleteEntry: () -> Void = {}
+  override func menu(for event: NSEvent) -> NSMenu? {
+    let menu = super.menu(for: event) ?? NSMenu()
+    menu.addItem(.separator())
+    for (title, action) in [(L("Edit"), #selector(editJournalEntry)), (L("Delete"), #selector(deleteJournalEntry))] {
+      let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+      item.target = self
+      menu.addItem(item)
+    }
+    return menu
+  }
+  @objc private func editJournalEntry() { editEntry() }
+  @objc private func deleteJournalEntry() { deleteEntry() }
 }
