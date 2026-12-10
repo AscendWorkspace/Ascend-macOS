@@ -766,9 +766,6 @@ struct SkillsView: View {
           }
         }
       }
-      if !skill.restrictsFocus {
-        if skill.restrictsFocus { Text(FocusList.summary(skill)).font(.system(size: 12)).foregroundStyle(.secondary) }
-      }
     }
   }
   private func skillRow(_ skill: Skill, quests: [Quest]) -> some View {
@@ -1430,18 +1427,11 @@ struct AnalyticsView: View {
     let date: Date
     let index: Double
   }
-  private var days: [HistoryDay] {
-    let count = summary.history.count
-    guard count > 0 else { return [] }
-    let current = min(page, max(0, (count - 1) / range))
-    let end = count - current * range
-    let start = max(0, end - range)
-    return Array(summary.history[start..<end])
+  private var historyPage: AnalyticsHistoryPage {
+    AnalyticsHistoryPage(dayCount: summary.history.count, period: range, requested: page)
   }
-  private var canGoOlder: Bool {
-    let count = summary.history.count
-    let current = min(page, max(0, (count - 1) / range))
-    return count - current * range - range > 0
+  private var days: [HistoryDay] {
+    Array(summary.history[historyPage.indices])
   }
   private func periodTitle(for days: [HistoryDay]) -> String {
     guard let first = days.first?.day, let last = days.last?.day else { return "" }
@@ -1476,24 +1466,24 @@ struct AnalyticsView: View {
           .frame(width: 240, height: WorkspaceHeaderLayout.controlSize)
         HStack(spacing: 10) {
           Button {
-            page += 1
+            page = historyPage.index + 1
           } label: {
             Image(systemName: "chevron.left")
           }
           .buttonStyle(.borderless).pointingHandCursor()
-          .disabled(!canGoOlder)
+          .disabled(!historyPage.canGoOlder)
           .help("Previous period")
           .accessibilityLabel(Text("Previous period"))
           Text(periodTitle(for: days)).font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
             .lineLimit(1)
             .minimumScaleFactor(0.85)
           Button {
-            page = max(0, page - 1)
+            page = max(0, historyPage.index - 1)
           } label: {
             Image(systemName: "chevron.right")
           }
           .buttonStyle(.borderless).pointingHandCursor()
-          .disabled(page == 0)
+          .disabled(!historyPage.canGoNewer)
           .help("Next period")
           .accessibilityLabel(Text("Next period"))
         }

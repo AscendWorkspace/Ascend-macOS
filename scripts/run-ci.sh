@@ -13,6 +13,7 @@ rust() {
     run ./scripts/cargo.sh test --workspace --locked
 }
 build() {
+    run python3 scripts/test-build-metadata.py
     run ./scripts/test-build-whisper.sh
     run ./scripts/build-app.sh
 }
@@ -20,6 +21,7 @@ swift_tests() {
     run ./native/tests/run-ai.sh
     run ./native/tests/run-notifications.sh
     run ./native/tests/run-presence.sh
+    run ./native/tests/run-orb.sh
 }
 engine() {
     run ./scripts/cargo.sh build --release --locked -p ascend-bridge

@@ -190,6 +190,8 @@ fn a_listed_app_or_site_is_required_before_the_timer_counts() {
     assert!(!f.0.state.active.as_ref().unwrap().focus_confirmed);
 
     f.0.run(Command::Focus {
+        id: None,
+        observed_at_ms: None,
         bundle_id: "com.apple.Safari".into(),
         host: Some("notgithub.com".into()),
         site_unavailable: false,
@@ -200,6 +202,8 @@ fn a_listed_app_or_site_is_required_before_the_timer_counts() {
     assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, 0);
 
     f.0.run(Command::Focus {
+        id: None,
+        observed_at_ms: None,
         bundle_id: "com.apple.Safari".into(),
         host: Some("https://docs.github.com/rust".into()),
         site_unavailable: false,
@@ -235,12 +239,79 @@ fn strict_presence_and_focus_must_overlap() {
     });
     f.0.focus = Some(FocusLease {
         id: f.id(),
+        observed_at_ms: unix_millis(),
         from: now - Duration::from_secs(2),
         until: now,
         allowed: true,
     });
     f.0.advance().unwrap();
     assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, 2);
+}
+
+#[test]
+fn focus_observations_keep_their_session_age_order_and_original_expiry() {
+    let mut f = Fixture::new(false);
+    f.0.state.skills[0].focus_rules.apps = vec!["com.apple.dt.Xcode".into()];
+    let session = f.id();
+    let report = |id, observed_at_ms, allowed| Command::Focus {
+        id: Some(id),
+        observed_at_ms: Some(observed_at_ms),
+        bundle_id: if allowed {
+            "com.apple.dt.Xcode".into()
+        } else {
+            "com.apple.finder".into()
+        },
+        host: None,
+        site_unavailable: false,
+    };
+    let observed = unix_millis();
+    f.0.run(report(Id::new_v4(), observed, true)).unwrap();
+    f.0.run(report(session, observed - 3000, true)).unwrap();
+    f.0.run(report(session, observed + 3000, true)).unwrap();
+    assert!(f.0.focus.is_none());
+    assert!(!f.0.state.active.as_ref().unwrap().focus_confirmed);
+
+    let cached = unix_millis() - 1500;
+    f.0.run(report(session, cached, false)).unwrap();
+    let pending_expiry = f.0.focus.unwrap().until;
+    f.0.run(report(session, cached, true)).unwrap();
+    let lease = f.0.focus.unwrap();
+    assert!(lease.allowed);
+    assert!(lease.until <= pending_expiry);
+    assert!(lease.until.saturating_duration_since(Instant::now()) <= Duration::from_millis(1000));
+    f.0.run(report(session, cached, true)).unwrap();
+    assert!(f.0.focus.unwrap().until <= lease.until);
+
+    let denied = unix_millis();
+    f.0.run(report(session, denied, false)).unwrap();
+    f.0.run(report(session, cached, true)).unwrap();
+    assert!(!f.0.focus.unwrap().allowed);
+    assert!(!f.0.state.active.as_ref().unwrap().focus_confirmed);
+    f.0.run(Command::DiscardSession { id: session }).unwrap();
+    f.0.run(Command::Start {
+        id: f.2,
+        strict: false,
+    })
+    .unwrap();
+    f.0.run(report(session, unix_millis(), true)).unwrap();
+    assert!(f.0.focus.is_none());
+    assert!(!f.0.state.active.as_ref().unwrap().focus_confirmed);
+}
+
+#[test]
+fn strict_preference_overrides_a_stale_clients_start_flag() {
+    let mut f = Fixture::new(false);
+    f.0.run(Command::DiscardSession { id: f.id() }).unwrap();
+    f.0.state.settings.strict_mode = true;
+    f.0.run(Command::Start {
+        id: f.2,
+        strict: false,
+    })
+    .unwrap();
+    assert!(f.0.state.active.as_ref().unwrap().strict);
+    f.0.last = Instant::now() - Duration::from_secs(2);
+    f.0.advance().unwrap();
+    assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, 0);
 }
 
 #[test]
@@ -330,6 +401,8 @@ fn changing_active_skill_focus_rules_invalidates_the_old_permission() {
     f.0.run(change(FocusListMode::OnlyListed, apps.clone()))
         .unwrap();
     f.0.run(Command::Focus {
+        id: None,
+        observed_at_ms: None,
         bundle_id: "com.apple.dt.Xcode".into(),
         host: None,
         site_unavailable: false,
@@ -345,6 +418,8 @@ fn changing_active_skill_focus_rules_invalidates_the_old_permission() {
     f.0.advance().unwrap();
     assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, before);
     f.0.run(Command::Focus {
+        id: None,
+        observed_at_ms: None,
         bundle_id: "com.apple.dt.Xcode".into(),
         host: None,
         site_unavailable: false,
@@ -355,6 +430,8 @@ fn changing_active_skill_focus_rules_invalidates_the_old_permission() {
     f.0.advance().unwrap();
     assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, before);
     f.0.run(Command::Focus {
+        id: None,
+        observed_at_ms: None,
         bundle_id: "com.apple.Terminal".into(),
         host: None,
         site_unavailable: false,
@@ -390,6 +467,8 @@ fn moving_active_quest_invalidates_the_old_skills_focus_permission() {
     })
     .unwrap();
     f.0.run(Command::Focus {
+        id: None,
+        observed_at_ms: None,
         bundle_id: "com.apple.dt.Xcode".into(),
         host: None,
         site_unavailable: false,
@@ -450,6 +529,21 @@ fn stale_csv_preview_cannot_replace_newer_timer_or_profile() {
     f.0.repo.checkpoint(&f.0.state).unwrap();
     assert!(f.0.run(Command::ConfirmImport).is_err());
     assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, 90);
+}
+
+#[test]
+fn importing_a_session_discards_the_previous_clocks_fraction() {
+    let mut f = Fixture::new(false);
+    let mut imported = f.0.state.clone();
+    imported.active.as_mut().unwrap().id = Id::new_v4();
+    imported.active.as_mut().unwrap().elapsed_seconds = 42;
+    f.0.pending = Some((imported, None));
+    f.0.fraction = Duration::from_millis(900);
+    f.0.run(Command::ConfirmImport).unwrap();
+    assert_eq!(f.0.fraction, Duration::ZERO);
+    let active = f.0.state.active.as_ref().unwrap();
+    assert_eq!(active.elapsed_seconds, 42);
+    assert!(!active.running);
 }
 #[test]
 fn reopening_does_not_reinterpret_future_routine_history() {

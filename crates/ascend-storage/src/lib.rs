@@ -475,6 +475,11 @@ impl Repository {
         Ok(backup)
     }
     pub fn export_csv(&self, state: &GameState, path: &Path) -> Result<()> {
+        if path.extension().is_none_or(|v| v != "csv") {
+            return Err(
+                std::io::Error::other("Для экспорта CSV выберите файл с расширением .csv").into(),
+            );
+        }
         let mut w = csv::Writer::from_writer(Vec::new());
         w.write_record([
             "id",
@@ -576,8 +581,7 @@ impl Repository {
                 .into());
             }
             let session_id: Id = get("id")?.parse().map_err(|_| parse_error())?;
-            let was_present = next.sessions.iter().any(|s| s.id == session_id);
-            next.complete(Completion {
+            let completion = Completion {
                 id: session_id,
                 quest_id,
                 seconds: get("seconds")?.parse().map_err(|_| parse_error())?,
@@ -590,17 +594,35 @@ impl Repository {
                 utc_offset_seconds: get("utc_offset_seconds")?
                     .parse()
                     .map_err(|_| parse_error())?,
-            })?;
-            if !was_present
-                && let Some(value) = headers
-                    .iter()
-                    .position(|h| h == "strict")
-                    .and_then(|i| row.get(i))
-            {
-                let strict: bool = value.parse().map_err(|_| parse_error())?;
-                if let Some(session) = next.sessions.iter_mut().find(|s| s.id == session_id) {
-                    session.strict = strict;
+            };
+            let strict = headers
+                .iter()
+                .position(|h| h == "strict")
+                .and_then(|i| row.get(i))
+                .map(|value| value.parse::<bool>().map_err(|_| parse_error()))
+                .transpose()?;
+            if let Some(existing) = next.sessions.iter().find(|s| s.id == session_id) {
+                if existing.quest_id != completion.quest_id
+                    || existing.seconds != completion.seconds
+                    || existing.result != completion.result
+                    || existing.completed_quest != completion.finish_quest
+                    || existing.day != completion.day
+                    || existing.completed_at != completion.at
+                    || existing.utc_offset_seconds != completion.utc_offset_seconds
+                    || strict.is_some_and(|strict| existing.strict != strict)
+                {
+                    return Err(EngineError::Invalid(
+                        "CSV содержит разные данные для существующего ID сессии".into(),
+                    )
+                    .into());
                 }
+                continue;
+            }
+            next.complete(completion)?;
+            if let Some(strict) = strict
+                && let Some(session) = next.sessions.iter_mut().find(|s| s.id == session_id)
+            {
+                session.strict = strict;
             }
         }
         check_import_limit(&reader.into_inner())?;
@@ -1015,6 +1037,48 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn csv_rejects_conflicting_session_ids_without_changing_the_base() {
+        let directory = dir();
+        let (repo, mut state) = Repository::open(&directory).unwrap();
+        let quest = add_quest(&mut state);
+        state
+            .complete(Completion {
+                id: Id::new_v4(),
+                quest_id: quest,
+                seconds: 1500,
+                result: "Original result".into(),
+                finish_quest: false,
+                day: Local::now().date_naive(),
+                at: chrono::Utc::now(),
+                utc_offset_seconds: 0,
+            })
+            .unwrap();
+        let before = serde_json::to_value(&state).unwrap();
+        let path = directory.join("sessions.csv");
+        for field in 0..7 {
+            let mut conflicting = state.clone();
+            let session = &mut conflicting.sessions[0];
+            match field {
+                0 => session.result = "Changed result".into(),
+                1 => session.seconds += 1,
+                2 => session.day += chrono::Duration::days(1),
+                3 => session.completed_at += chrono::Duration::seconds(1),
+                4 => session.utc_offset_seconds = 3600,
+                5 => session.completed_quest = true,
+                _ => session.strict = true,
+            }
+            repo.export_csv(&conflicting, &path).unwrap();
+            assert!(Repository::read_csv(&path, &state).is_err());
+            assert_eq!(serde_json::to_value(&state).unwrap(), before);
+        }
+        repo.export_csv(&state, &path).unwrap();
+        let duplicate = Repository::read_csv(&path, &state).unwrap();
+        assert_eq!(duplicate.sessions, state.sessions);
+        assert_eq!(duplicate.character_xp_milli, state.character_xp_milli);
+        drop(repo);
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
     fn loads_keep_one_revision_during_concurrent_writes() {
         use std::sync::{Arc, Barrier};
         let dir = dir();
@@ -1086,6 +1150,24 @@ mod tests {
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("occupied")]);
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn csv_export_cannot_replace_the_database_or_its_sidecars() {
+        let directory = dir();
+        let (mut repo, state) = Repository::open(&directory).unwrap();
+        let database = directory.join("ascend.sqlite3");
+        let before = fs::read(&database).unwrap();
+        for name in ["ascend.sqlite3", "ascend.sqlite3-wal", "ascend.sqlite3-shm"] {
+            assert!(repo.export_csv(&state, &directory.join(name)).is_err());
+        }
+        assert_eq!(fs::read(&database).unwrap(), before);
+        repo.load().unwrap();
+        repo.export_csv(&state, &directory.join("sessions.csv"))
+            .unwrap();
+        drop(repo);
+        let (repo, _) = Repository::open(&directory).unwrap();
+        drop(repo);
+        fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn csv_unknown_foreign_keys_do_not_change_base() {

@@ -21,4 +21,5 @@ require(helper['CFBundleVersion'] == engine['build'], 'Helper build mismatch')
 require(helper['CFBundleShortVersionString'] == engine['bundle_version'], 'Helper version mismatch')
 if os.environ.get('GITHUB_SHA'):
     require(manifest['source_commit'] == os.environ['GITHUB_SHA'], 'Source commit mismatch')
+    require(manifest.get('source_dirty') is False, 'Artifact was built from uncommitted sources')
 print('Packaged product, helper, engine, protocol and manifest identities verified.')

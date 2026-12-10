@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
 jobs:
   checks:
     name: Verify release
@@ -17,7 +20,7 @@ jobs:
     name: Package DMG and ZIP
     needs: checks
     environment: release
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

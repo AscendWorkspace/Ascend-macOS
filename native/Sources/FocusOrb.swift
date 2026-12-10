@@ -147,6 +147,18 @@ final class OrbSurface: NSView {
     renderFrame(elapsed: 0)
   }
 
+  override func viewDidHide() {
+    super.viewDidHide()
+    // Hiding an ancestor does not change the window's occlusion state.
+    schedule()
+  }
+
+  override func viewDidUnhide() {
+    super.viewDidUnhide()
+    schedule()
+    renderFrame(elapsed: 0)
+  }
+
   override func layout() {
     super.layout()
     if renderedBounds != bounds { renderFrame(elapsed: 0) }

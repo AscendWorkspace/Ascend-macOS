@@ -14,18 +14,24 @@ import SwiftUI
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     guard let store = Self.store else { return .terminateNow }
     DispatchQueue.main.async {
-      store.presence.end()
-      let finish = { store.prepareToTerminate { sender.reply(toApplicationShouldTerminate: $0) } }
-      let flushAI: () -> Void = {
-        Task { @MainActor in
-          await Self.ai?.prepareToTerminate()
-          finish()
+      // Draining may cancel Quit. Keep the AI and notification services usable
+      // until accepted profile writes have finished successfully.
+      store.prepareToTerminate { success in
+        guard success else {
+          sender.reply(toApplicationShouldTerminate: false)
+          return
         }
-      }
-      if let notifications = Self.notifications {
-        notifications.prepareToTerminate(completion: flushAI)
-      } else {
-        flushAI()
+        let flushAI: () -> Void = {
+          Task { @MainActor in
+            await Self.ai?.prepareToTerminate()
+            sender.reply(toApplicationShouldTerminate: true)
+          }
+        }
+        if let notifications = Self.notifications {
+          notifications.prepareToTerminate(completion: flushAI)
+        } else {
+          flushAI()
+        }
       }
     }
     return .terminateLater
@@ -962,7 +968,8 @@ struct RootView: View {
     }
     .background {
       if let goBack = controls.goBack {
-        WorkspaceBackSwipe(onBack: goBack).allowsHitTesting(false)
+        WorkspaceBackSwipe(enabled: store.sheet == nil && !orbPanelVisible, onBack: goBack)
+          .allowsHitTesting(false)
       }
     }
     .ignoresSafeArea(.container, edges: .top)
@@ -1435,10 +1442,11 @@ struct WorkspaceControls: View {
 }
 
 private struct WorkspaceBackSwipe: NSViewRepresentable {
+  var enabled: Bool
   var onBack: () -> Void
 
   func makeCoordinator() -> Coordinator {
-    Coordinator(onBack: onBack)
+    Coordinator(enabled: enabled, onBack: onBack)
   }
   func makeNSView(context: Context) -> NSView {
     let view = NSView()
@@ -1447,6 +1455,7 @@ private struct WorkspaceBackSwipe: NSViewRepresentable {
     return view
   }
   func updateNSView(_ nsView: NSView, context: Context) {
+    context.coordinator.enabled = enabled
     context.coordinator.onBack = onBack
   }
   static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -1454,11 +1463,15 @@ private struct WorkspaceBackSwipe: NSViewRepresentable {
   }
 
   @MainActor final class Coordinator {
+    var enabled: Bool {
+      didSet { if !enabled { tracking = BackSwipeTracking() } }
+    }
     var onBack: () -> Void
     var monitor: Any?
     weak var view: NSView?
     private var tracking = BackSwipeTracking()
-    init(onBack: @escaping () -> Void) {
+    init(enabled: Bool, onBack: @escaping () -> Void) {
+      self.enabled = enabled
       self.onBack = onBack
     }
     func start() {
@@ -1474,7 +1487,7 @@ private struct WorkspaceBackSwipe: NSViewRepresentable {
     }
     isolated deinit { stop() }
     @MainActor func handles(_ event: NSEvent) -> Bool {
-      guard let window = view?.window, event.window === window, window.attachedSheet == nil,
+      guard enabled, let window = view?.window, event.window === window, window.attachedSheet == nil,
         event.hasPreciseScrollingDeltas, !GraphInputTarget.contains(event)
       else { return false }
       switch tracking.update(
