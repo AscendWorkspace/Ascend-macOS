@@ -45,6 +45,8 @@ pub struct Skill {
     pub xp_milli: u64,
     pub mastery: u32,
     pub evidence: Vec<String>,
+    #[serde(default)]
+    pub archived: bool,
     pub prerequisites: Vec<Id>,
     #[serde(flatten)]
     pub focus_rules: FocusRules,
@@ -296,6 +298,10 @@ pub struct Quest {
     pub estimate_minutes: u32,
     #[serde(default = "default_planned_sessions")]
     pub planned_sessions: u32,
+    #[serde(default)]
+    pub habit_duration_limited: bool,
+    #[serde(default)]
+    pub habit_duration_start: Option<NaiveDate>,
     pub difficulty: f64,
     pub bonus_milli: u64,
     pub deadline: Option<NaiveDate>,
@@ -438,22 +444,6 @@ impl Default for Settings {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RoutineItem {
-    pub id: Id,
-    pub title: String,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RoutineVersion {
-    pub effective_from: NaiveDate,
-    pub enabled: bool,
-    pub items: Vec<RoutineItem>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RoutineDay {
-    pub day: NaiveDate,
-    pub completed: Vec<Id>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameState {
     pub schema_version: u32,
     pub created_at: DateTime<Utc>,
@@ -469,9 +459,7 @@ pub struct GameState {
     pub events: Vec<GameEvent>,
     pub active: Option<ActiveSession>,
     #[serde(default)]
-    pub routine_versions: Vec<RoutineVersion>,
-    #[serde(default)]
-    pub routine_days: Vec<RoutineDay>,
+    pub habit_history: Option<crate::habit_history::HabitHistory>,
 }
 impl Default for GameState {
     fn default() -> Self {
@@ -489,8 +477,7 @@ impl Default for GameState {
             journal: vec![],
             events: vec![],
             active: None,
-            routine_versions: vec![],
-            routine_days: vec![],
+            habit_history: None,
         }
     }
 }
@@ -515,7 +502,7 @@ impl GameState {
         });
     }
     pub fn skill_unlocked(&self, skill: &Skill) -> bool {
-        skill
+        !skill.archived && skill
             .prerequisites
             .iter()
             .all(|id| self.skills.iter().any(|s| s.id == *id && s.mastery > 0))
@@ -528,11 +515,55 @@ impl GameState {
             .collect::<std::collections::HashSet<_>>()
             .len()
     }
+    pub fn habit_start(q: &Quest) -> NaiveDate {
+        q.created_at.with_timezone(&chrono::Local).date_naive()
+    }
+    pub fn habit_limit_start(q: &Quest) -> NaiveDate {
+        q.habit_duration_start.unwrap_or_else(|| Self::habit_start(q))
+    }
+    pub fn habit_ended(q: &Quest, day: NaiveDate) -> bool {
+        q.kind == QuestKind::Habit && q.habit_duration_limited && q.planned_sessions > 0
+            && (day - Self::habit_limit_start(q)).num_days() >= i64::from(q.planned_sessions)
+    }
+    /// A duration edit cannot revoke an obligation already recorded for this day.
+    /// The history reconciler keeps today's period and installs the new end tomorrow.
+    pub fn habit_ended_on(&self, q: &Quest, day: NaiveDate) -> bool {
+        Self::habit_ended(q, day) && !self.habit_due_on(q, day)
+    }
+    fn habit_due_on(&self, q: &Quest, day: NaiveDate) -> bool {
+        q.kind == QuestKind::Habit && self.habit_history.as_ref().is_some_and(|history| {
+            history.periods.iter().any(|period| period.quest_id == q.id && period.contains(day))
+        })
+    }
+    pub fn quest_deadline_due(&self, q: &Quest, day: NaiveDate) -> bool {
+        q.deadline.is_some_and(|deadline| deadline < day)
+            && matches!(q.status, Status::Planned | Status::Active | Status::Paused)
+            && !self.active.as_ref().is_some_and(|session| session.quest_id == q.id)
+            && !self.habit_due_on(q, day)
+    }
+    pub fn habit_done_on(&self, q: &Quest, day: NaiveDate) -> bool {
+        self.sessions.iter().any(|s| s.quest_id == q.id && s.day == day && s.completed_quest)
+    }
+    pub fn quest_status_on(&self, q: &Quest, day: NaiveDate) -> Status {
+        if q.kind != QuestKind::Habit || matches!(q.status, Status::Cancelled | Status::Missed | Status::Completed) {
+            return q.status;
+        }
+        if self.habit_ended_on(q, day) {
+            let start = Self::habit_limit_start(q);
+            let count = self.sessions.iter().filter(|s| s.quest_id == q.id && s.completed_quest
+                && s.day >= start && (s.day - start).num_days() < i64::from(q.planned_sessions))
+                .map(|s| s.day).collect::<std::collections::HashSet<_>>().len();
+            return if count >= q.planned_sessions as usize { Status::Completed } else { Status::Missed };
+        }
+        if self.habit_done_on(q, day) { return Status::Completed; }
+        if q.status == Status::Paused { return Status::Paused; }
+        if self.active.as_ref().is_some_and(|s| s.quest_id == q.id) { Status::Active } else { Status::Planned }
+    }
     pub fn quest_fulfilled(&self, q: &Quest) -> bool {
         if q.status == Status::Completed {
             return true;
         }
-        q.kind == QuestKind::Habit && self.habit_days(q.id) >= q.planned_sessions.max(7) as usize
+        q.kind == QuestKind::Habit && self.habit_days(q.id) >= (if q.planned_sessions == 0 { 7 } else { q.planned_sessions }) as usize
     }
     /// Cancelled and missed quests are set aside. A skill with no remaining quests is ready to verify once.
     pub fn skill_quests_completed(&self, id: Id) -> bool {
@@ -541,11 +572,11 @@ impl GameState {
             .filter(|q| q.skill_id == id && !matches!(q.status, Status::Cancelled | Status::Missed))
             .all(|q| self.quest_fulfilled(q))
     }
-    pub fn quest_unlocked(&self, q: &Quest) -> bool {
+    pub fn quest_unlocked_on(&self, q: &Quest, day: NaiveDate) -> bool {
         q.dependencies.iter().all(|id| {
             self.quests
                 .iter()
-                .any(|p| p.id == *id && self.quest_fulfilled(p))
+                .any(|p| p.id == *id && self.quest_status_on(p, day) == Status::Completed)
         }) && self
             .skills
             .iter()
@@ -578,16 +609,11 @@ impl GameState {
     /// A deadline that has passed closes the quest as missed. The active session is left alone
     /// so a sitting already underway can still be saved.
     pub fn settle_deadlines(&mut self, today: chrono::NaiveDate) {
-        let active = self.active.as_ref().map(|session| session.quest_id);
+        let due: std::collections::HashSet<_> = self.quests.iter()
+            .filter(|q| self.quest_deadline_due(q, today)).map(|q| q.id).collect();
         let mut missed = Vec::new();
         for quest in &mut self.quests {
-            if quest.deadline.is_some_and(|deadline| deadline < today)
-                && matches!(
-                    quest.status,
-                    Status::Planned | Status::Active | Status::Paused
-                )
-                && active != Some(quest.id)
-            {
+            if due.contains(&quest.id) {
                 quest.status = Status::Missed;
                 missed.push(quest.title.clone());
             }
@@ -606,6 +632,7 @@ impl GameState {
             xp_milli: 0,
             mastery: 0,
             evidence: vec![],
+            archived: false,
             prerequisites,
             focus_rules: FocusRules::default(),
         });

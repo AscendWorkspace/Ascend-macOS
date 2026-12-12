@@ -8,7 +8,6 @@ struct DashboardView: View {
     GeometryReader { viewport in
       let contentWidth = max(0, viewport.size.width - WorkspaceHeaderLayout.sideInset)
       let wideTop = DashboardTopSizing.isWide(contentWidth)
-      let sideBySide = DashboardTopSizing.lowerIsWide(contentWidth)
       ScreenLayout(topPadding: WorkspaceHeaderLayout.topInset,
                    trailingPadding: WorkspaceHeaderLayout.sideInset,
                    bottomPadding: WorkspaceHeaderLayout.sidebarInset) {
@@ -24,10 +23,7 @@ struct DashboardView: View {
                           compact: DashboardTopSizing.usesCompactTimer(contentWidth),
                           matchHeight: wideTop)
         }
-        DashboardPairLayout(wide: sideBySide, summaryBesideTimer: wideTop) {
-          PracticeListView(practice: practice)
-          DailyRoutineView(summary: summary)
-        }
+        PracticeListView(practice: practice)
       }
     }
     .transformAnchorPreference(key: DashboardOrbAnchors.self, value: .bounds) { value, anchor in

@@ -3,7 +3,6 @@
 "Today" = "Today";
 "How it repeats" = "How it repeats";
 "Nothing to practice yet" = "Nothing to practice yet";
-"Add something you start with a timer. A check without a timer belongs in the routine." = "Add something you start with a timer. A check without a timer belongs in the routine.";
 "Each start counts as one session toward the plan." = "Each start counts as one session toward the plan.";
 "Start it once today. Tomorrow it is ready again." = "Start it once today. Tomorrow it is ready again.";
 "A larger goal. Bonus XP, if you set any, arrives when every session is done." = "A larger goal. Bonus XP, if you set any, arrives when every session is done.";
@@ -129,11 +128,9 @@
 "Delete skill" = "Delete skill";
 "Select skills" = "Select skills";
 "Delete these skills?" = "Delete these skills?";
-"The selected skills and their quests, sessions, and weekly goals will be removed." = "The selected skills and their quests, sessions, and weekly goals will be removed.";
 "No quests yet" = "No quests yet";
 "Delete this skill?" = "Delete this skill?";
 "Delete" = "Delete";
-"The skill and its quests, sessions, and weekly goals will be removed." = "The skill and its quests, sessions, and weekly goals will be removed.";
 "Character level" = "Character level";
 "Practice today" = "Practice today";
 "Weekly balance" = "Weekly balance";
@@ -485,41 +482,8 @@
 "Waiting for a fresh camera frame." = "Waiting for a fresh camera frame.";
 "Face detection failed. Restart the camera or end the session." = "Face detection failed. Restart the camera or end the session.";
 
-"Daily routine" = "Daily routine";
 "%d of %d" = "%d of %d";
 "Edit" = "Edit";
-"All done for today" = "All done for today";
-"Routine completion · %@%% over 28 days" = "Routine completion · %@%% over 28 days";
-"Changes tomorrow" = "Changes tomorrow";
-"Paused tomorrow" = "Paused tomorrow";
-"Small steps, every day" = "Small steps, every day";
-"Starts tomorrow" = "Starts tomorrow";
-"Routine paused" = "Routine paused";
-"Create a checklist that contributes to your discipline." = "Create a checklist that contributes to your discipline.";
-"You can update your daily checklist at any time." = "You can update your daily checklist at any time.";
-"Create routine" = "Create routine";
-"Edit daily routine" = "Edit daily routine";
-"Repeat daily" = "Repeat daily";
-"Changes take effect tomorrow. Today's checklist and past results stay as they are." = "Changes take effect tomorrow. Today's checklist and past results stay as they are.";
-"Your routine starts today. Each completed item contributes to discipline." = "Your routine starts today. Each completed item contributes to discipline.";
-"Use unique names, up to 100 characters each." = "Use unique names, up to 100 characters each.";
-"Routine item %d" = "Routine item %d";
-"Remove routine item" = "Remove routine item";
-"Remove %@ from the routine?" = "Remove %@ from the routine?";
-"This task leaves the routine. Past days keep their own marks." = "This task leaves the routine. Past days keep their own marks.";
-"Add item" = "Add item";
-"New task" = "New task";
-"e.g. Plan the day" = "e.g. Plan the day";
-"e.g. Read for 15 minutes" = "e.g. Read for 00h 15m";
-"e.g. Tidy the desk" = "e.g. Tidy the desk";
-"Create your daily routine" = "Create your daily routine";
-"Choose a few real actions. A routine adds up to 40 discipline points from finished days, and one item counts less than a full list." = "Choose a few real actions. A routine adds up to 40 discipline points from finished days, and one item counts less than a full list.";
-"Set up later" = "Set up later";
-"Plans can reach 100 on their own. A routine then counts for up to 40 points and plans for 60. Four or more items fill the routine share; one item fills a quarter of it." = "Plans can reach 100 on their own. A routine then counts for up to 40 points and plans for 60. Four or more items fill the routine share; one item fills a quarter of it.";
-"Routine points come from finished days. Today is not judged yet, and a day you never open is skipped rather than failed." = "Routine points come from finished days. Today is not judged yet, and a day you never open is skipped rather than failed.";
-"Accept a daily plan or create a routine to start building your discipline history." = "Accept a daily plan or create a routine to start building your discipline history.";
-
-"Routine updated" = "Routine updated";
 "Days to establish" = "Days to establish";
 "Hard" = "Hard";
 "Paid when every planned session is done, and never more than the practice XP earned on this milestone." = "Paid when every planned session is done, and never more than the practice XP earned on this milestone.";
@@ -920,3 +884,33 @@
 "Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. A habit establishes a skill after its planned number of completed days, with a minimum of 7 distinct days." = "Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. A habit establishes a skill after its planned number of completed days, with a minimum of 7 distinct days.";
 
 "Enable ChatGPT plan usage" = "Enable ChatGPT plan usage";
+
+"Select quests" = "Select quests";
+"Select entries" = "Select entries";
+"Delete entries" = "Delete entries";
+"Delete selected quests?" = "Delete selected quests?";
+"Quests without history will be deleted. Quests with saved progress will be moved to closed quests; sessions and earned XP are preserved." = "Quests without history will be deleted. Quests with saved progress will be moved to closed quests; sessions and earned XP are preserved.";
+"Delete selected entries?" = "Delete selected entries?";
+"The selected journal entries will be permanently removed." = "The selected journal entries will be permanently removed.";
+"Step %d of 2" = "Step %d of 2";
+"Only active Every day quests count as expected repetitions. Completed repetitions of inactive quests still count on the days they were recorded." = "Only active Every day quests count as expected repetitions. Completed repetitions of inactive quests still count on the days they were recorded.";
+"Complete Every day quests to start building your discipline history." = "Complete Every day quests to start building your discipline history.";
+"Quest deleted" = "Quest deleted";
+"Selected: %d" = "Selected: %d";
+
+"Limit duration" = "Limit duration";
+"Duration in days" = "Duration in days";
+"Unlimited" = "Unlimited";
+"A daily quest unlocks its dependents as soon as it is completed today. Tomorrow it must be completed again." = "A daily quest unlocks its dependents as soon as it is completed today. Tomorrow it must be completed again.";
+"Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. Unlimited habits count toward mastery after 7 completed days; limited habits after their planned number of completed days." = "Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. Unlimited habits count toward mastery after 7 completed days; limited habits after their planned number of completed days.";
+
+"Habits earn 1 XP × difficulty, up to 4 XP per day, and that time counts toward R. Unlimited habits count toward mastery after 7 completed days; limited habits after their planned number of completed days." = "Habits earn 1 XP × difficulty, up to 4 XP per day, and that time counts toward R. Unlimited habits count toward mastery after 7 completed days; limited habits after their planned number of completed days.";
+"Discipline is the priority-weighted percentage of completed Every day quests over the last 28 calendar days, including today." = "Discipline is the priority-weighted percentage of completed Every day quests over the last 28 calendar days, including today.";
+"Delete selected items" = "Delete selected items";
+
+"Skills with history or dependencies will be closed. Sessions, goals and earned XP are preserved." = "Skills with history or dependencies will be closed. Sessions, goals and earned XP are preserved.";
+"Recurring load: %lld min/day (%d daily quests)." = "Recurring load: %lld min/day (%d daily quests).";
+"%d unlimited daily quests (%lld min/day); no finite total for them." = "%d unlimited daily quests (%lld min/day); no finite total for them.";
+"%@: %d min/day, unlimited duration." = "%@: %d min/day, unlimited duration.";
+"%d daily quests: %d min/day each, unlimited duration." = "%d daily quests: %d min/day each, unlimited duration.";
+"Cannot create or edit quests on an archived skill." = "Cannot create or edit quests on an archived skill.";

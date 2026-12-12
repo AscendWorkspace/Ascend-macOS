@@ -31,7 +31,6 @@ integration() {
     run ./native/tests/run-skill-tree.sh
     run ./native/tests/run-quest-tree.sh
     run ./native/tests/run-sessions.sh
-    run ./native/tests/run-routine.sh
 }
 stability() {
     engine

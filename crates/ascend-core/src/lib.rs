@@ -2,8 +2,8 @@ pub mod balance;
 pub mod character;
 pub mod discipline;
 pub mod engine;
+pub mod habit_history;
 pub mod model;
-pub mod routine;
 pub mod xp;
 
 pub use engine::*;

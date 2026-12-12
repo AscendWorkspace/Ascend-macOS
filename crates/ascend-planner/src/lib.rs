@@ -110,8 +110,9 @@ pub fn propose(state: &GameState, today: NaiveDate) -> Vec<Id> {
         .quests
         .iter()
         .filter(|q| {
-            matches!(q.status, Status::Planned | Status::Paused | Status::Active)
-                && state.quest_unlocked(q)
+            matches!(q.status, Status::Planned | Status::Active)
+                && !state.habit_ended_on(q, today)
+                && state.quest_unlocked_on(q, today)
                 && !state
                     .sessions
                     .iter()
@@ -198,13 +199,14 @@ pub fn history_span(state: &GameState, today: NaiveDate) -> i64 {
         .chain(state.plans.iter().map(|plan| plan.day))
         .chain(state.checkins.iter().map(|check| check.day))
         .chain(state.journal.iter().map(|entry| entry.day))
+        .chain(state.habit_history.iter().flat_map(|h| h.periods.iter().map(|p| p.start).chain(h.completions.iter().map(|c| c.day))))
         .chain(
             state
-                .routine_versions
+                .quests
                 .iter()
-                .map(|version| version.effective_from),
+                .filter(|q| q.kind == QuestKind::Habit)
+                .map(|q| q.created_at.date_naive()),
         )
-        .chain(state.routine_days.iter().map(|record| record.day))
     {
         if day < earliest {
             earliest = day;
@@ -285,6 +287,8 @@ mod tests {
                 priority: 3,
                 estimate_minutes: 50,
                 planned_sessions: 1,
+                habit_duration_limited: false,
+                habit_duration_start: None,
                 difficulty: 1.0,
                 bonus_milli: 0,
                 deadline: None,
@@ -373,6 +377,8 @@ mod tests {
                 priority: 2,
                 estimate_minutes: 10,
                 planned_sessions: 1,
+                habit_duration_limited: false,
+                habit_duration_start: None,
                 difficulty: 1.0,
                 bonus_milli: 0,
                 deadline: None,
@@ -412,21 +418,18 @@ mod tests {
             assert_eq!(point.minutes, 50.0);
             assert_eq!(point.xp, 20.0);
             assert_eq!(point.fatigue, Some(20));
-            assert!((point.discipline.unwrap() - 100.0).abs() < 1e-8);
+            assert_eq!(point.discipline, None);
         }
         assert_eq!(points[15].minutes, 0.0);
         assert_eq!(points[15].fatigue, Some(20));
     }
     #[test]
-    fn routine_only_history_is_included_in_the_chart_span() {
+    fn empty_profile_uses_default_chart_span() {
         let today = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
-        let mut state = GameState {
+        let state = GameState {
             created_at: today.and_hms_opt(0, 0, 0).unwrap().and_utc(),
             ..GameState::default()
         };
-        state
-            .set_routine(vec!["Read".into()], true, today - Duration::days(365))
-            .unwrap();
-        assert_eq!(history_span(&state, today), 366);
+        assert_eq!(history_span(&state, today), 90);
     }
 }

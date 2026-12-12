@@ -33,6 +33,7 @@ pub struct Repository {
     revision: i64,
     ai_scope: Id,
     ai_revision: i64,
+    history_day: Option<chrono::NaiveDate>,
     pub backup_warning: Option<String>,
 }
 
@@ -41,6 +42,12 @@ struct AiReceipt<'a> {
     request_hash: &'a [u8],
     result: &'a serde_json::Value,
 }
+// Compatibility with old profiles only; no retired feature state or commands remain.
+const RETIRED_EVENT_KIND: &str = "routine_updated";
+fn discard_retired_events(state: &mut GameState) {
+    state.events.retain(|event| event.kind != RETIRED_EVENT_KIND);
+}
+
 impl Repository {
     pub fn open(directory: impl AsRef<Path>) -> Result<(Self, GameState)> {
         let directory = directory.as_ref().to_path_buf();
@@ -77,6 +84,7 @@ impl Repository {
             revision: 0,
             ai_scope: Id::nil(),
             ai_revision: 0,
+            history_day: None,
             backup_warning: None,
         };
         let mut state = repo.load()?;
@@ -103,7 +111,7 @@ impl Repository {
     pub fn load(&mut self) -> Result<GameState> {
         // All tables must belong to the same revision, even while another app writes.
         let tx = self.conn.unchecked_transaction()?;
-        let (rev, json): (i64, String) =
+        let (mut rev, json): (i64, String) =
             self.conn
                 .query_row("SELECT revision,data FROM profiles WHERE id=1", [], |r| {
                     Ok((r.get(0)?, r.get(1)?))
@@ -123,7 +131,33 @@ impl Repository {
         s.checkins = self.rows("checkins")?;
         s.journal = self.rows("journal_entries")?;
         s.events = self.rows("game_events")?;
+        let event_count = s.events.len();
+        discard_retired_events(&mut s);
         s.validate()?;
+        // One-way cleanup of retired v1 profile data. Unknown JSON fields are
+        // ignored by GameState; remove them from the stored metadata as well.
+        let retired_fields: bool = tx.query_row(
+            "SELECT json_type(data,'$.routine_versions') IS NOT NULL
+                 OR json_type(data,'$.routine_days') IS NOT NULL FROM profiles WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if retired_fields || s.events.len() != event_count {
+            let changed = tx.execute(
+                "UPDATE profiles SET revision=revision+1,
+                 data=json_remove(data,'$.routine_versions','$.routine_days')
+                 WHERE id=1 AND revision=?1",
+                [rev],
+            )?;
+            if changed != 1 {
+                return Err(StorageError::Conflict);
+            }
+            tx.execute(
+                "DELETE FROM game_events WHERE json_extract(data,'$.kind')=?1",
+                [RETIRED_EVENT_KIND],
+            )?;
+            rev += 1;
+        }
         tx.commit()?;
         self.revision = rev;
         self.ai_scope = ai_scope;
@@ -132,6 +166,17 @@ impl Repository {
     }
     pub fn save(&mut self, state: &GameState) -> Result<()> {
         self.save_changes(None, state, false, None)
+    }
+    /// Runtime provides its local calendar day (including fake clocks in tests).
+    pub fn set_history_day(&mut self, day: chrono::NaiveDate) {
+        self.history_day = Some(day);
+    }
+    fn record_history(&self, previous: &GameState, next: &mut GameState) {
+        if previous.habit_history.is_some() && previous.quests == next.quests && previous.sessions == next.sessions {
+            return;
+        }
+        habit_history::HabitHistory::reconcile(previous, next,
+            self.history_day.unwrap_or_else(|| Local::now().date_naive()));
     }
     pub fn ai_workspace(&self) -> (Id, i64) {
         (self.ai_scope, self.ai_revision)
@@ -182,6 +227,7 @@ impl Repository {
         }
         let mut next = state.clone();
         let result = f(&mut next)?;
+        self.record_history(state, &mut next);
         self.save_changes(
             Some(state),
             &next,
@@ -210,8 +256,7 @@ impl Repository {
             character_xp_milli: u64,
             settings: &'a Settings,
             active: &'a Option<ActiveSession>,
-            routine_versions: &'a [RoutineVersion],
-            routine_days: &'a [RoutineDay],
+            habit_history: &'a Option<habit_history::HabitHistory>,
             skills: [(); 0],
             quests: [(); 0],
             sessions: [(); 0],
@@ -227,8 +272,7 @@ impl Repository {
             character_xp_milli: state.character_xp_milli,
             settings: &state.settings,
             active: &state.active,
-            routine_versions: &state.routine_versions,
-            routine_days: &state.routine_days,
+            habit_history: &state.habit_history,
             skills: [],
             quests: [],
             sessions: [],
@@ -380,6 +424,7 @@ impl Repository {
     ) -> Result<T> {
         let mut next = state.clone();
         let result = f(&mut next)?;
+        self.record_history(state, &mut next);
         self.save_changes(Some(state), &next, false, None)?;
         *state = next;
         Ok(result)
@@ -452,6 +497,7 @@ impl Repository {
         input.read_to_end(&mut bytes)?;
         check_import_limit(&input)?;
         let mut state: GameState = serde_json::from_slice(&bytes)?;
+        discard_retired_events(&mut state);
         state.validate()?;
         if let Some(a) = &mut state.active {
             a.running = false;
@@ -463,6 +509,10 @@ impl Repository {
         if let Some(active) = &mut imported.active {
             active.running = false;
             active.presence_confirmed = false;
+        }
+        discard_retired_events(&mut imported);
+        if imported.habit_history.is_none() {
+            imported.habit_history = Some(habit_history::HabitHistory::from_legacy(&imported));
         }
         imported.validate()?;
         let backup = self.backup()?;
@@ -629,6 +679,7 @@ impl Repository {
         next.settings.strict_mode = strict_mode;
         next.active =
             active.filter(|active| !next.sessions.iter().any(|session| session.id == active.id));
+        habit_history::HabitHistory::reconcile(base, &mut next, Local::now().date_naive());
         next.validate()?;
         if let Some(a) = &mut next.active {
             a.running = false;
@@ -789,6 +840,82 @@ mod tests {
         std::env::temp_dir().join(format!("ascend-test-{}", Id::new_v4()))
     }
     #[test]
+    fn retired_profile_data_is_removed_without_changing_progress() {
+        let directory = dir();
+        let (mut repo, mut state) = Repository::open(&directory).unwrap();
+        let quest = add_quest(&mut state);
+        let day = Local::now().date_naive();
+        state
+            .complete(Completion {
+                id: Id::new_v4(),
+                quest_id: quest,
+                seconds: 1500,
+                result: "Practice".into(),
+                finish_quest: false,
+                day,
+                at: chrono::Utc::now(),
+                utc_offset_seconds: 0,
+            })
+            .unwrap();
+        state.journal.push(JournalEntry {
+            id: Id::new_v4(),
+            day,
+            text: "Keep this entry".into(),
+        });
+        state.event("profile_created", "Keep this event");
+        assert!(state.character_xp_milli > 0);
+        let expected = serde_json::to_value(&state).unwrap();
+        repo.save(&state).unwrap();
+        let retired = GameEvent {
+            id: Id::new_v4(),
+            at: chrono::Utc::now(),
+            kind: RETIRED_EVENT_KIND.into(),
+            description: "Retired data".into(),
+        };
+        repo.conn
+            .execute(
+                "UPDATE profiles SET data=json_set(data,'$.routine_versions',json('[{}]'),
+                 '$.routine_days',json('[{}]')) WHERE id=1",
+                [],
+            )
+            .unwrap();
+        repo.conn
+            .execute(
+                "INSERT INTO game_events(id,data) VALUES(?1,?2)",
+                params![retired.id.to_string(), serde_json::to_string(&retired).unwrap()],
+            )
+            .unwrap();
+        let old_revision = repo.revision;
+        drop(repo);
+
+        let (mut repo, loaded) = Repository::open(&directory).unwrap();
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), expected);
+        assert_eq!(repo.revision, old_revision + 1);
+        let metadata: String = repo
+            .conn
+            .query_row("SELECT data FROM profiles WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+        assert!(metadata.get("routine_versions").is_none());
+        assert!(metadata.get("routine_days").is_none());
+        assert_eq!(serde_json::to_value(repo.load().unwrap()).unwrap(), expected);
+        assert_eq!(repo.revision, old_revision + 1);
+
+        let mut legacy = expected.clone();
+        legacy["routine_versions"] = serde_json::json!([{}]);
+        legacy["routine_days"] = serde_json::json!([{}]);
+        legacy["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(retired).unwrap());
+        let path = directory.join("legacy.json");
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let imported = Repository::read_import(&path).unwrap();
+        assert_eq!(serde_json::to_value(imported).unwrap(), expected);
+        drop(repo);
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
     fn roundtrip_conflict_backup_and_import() {
         let dir = dir();
         let (mut a, mut s) = Repository::open(&dir).unwrap();
@@ -937,6 +1064,8 @@ mod tests {
             priority: 2,
             estimate_minutes: 25,
             planned_sessions: 1,
+            habit_duration_limited: false,
+            habit_duration_start: None,
             difficulty: 1.0,
             bonus_milli: 0,
             deadline: None,

@@ -42,7 +42,9 @@ def main():
         engine = Engine(directory)
         assert final in engine.ok("load")["summary"]["unlocked_skills"]
         engine.ok("delete_skill", id=first)
-        assert first not in next(s for s in engine.ok("load")["state"]["skills"] if s["id"] == merged)["prerequisites"]
+        state = engine.ok("load")["state"]
+        assert next(s for s in state["skills"] if s["id"] == first)["archived"]
+        assert first in next(s for s in state["skills"] if s["id"] == merged)["prerequisites"]
         engine.close()
     print("Skill tree bridge OK: XP vs milestones, all prerequisites, chained unlocking, persistence, deletion")
 

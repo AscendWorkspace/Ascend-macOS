@@ -36,7 +36,7 @@ struct SheetView: View {
       case .journal: JournalEntryForm(entryID: nil, viewportHeight: viewportHeight)
       case .editJournal(let id): JournalEntryForm(entryID: id, viewportHeight: viewportHeight)
       case .finish(let id, let quest, let seconds, let notes):
-        FinishForm(id: id, quest: quest, seconds: seconds, notes: notes)
+        FinishForm(id: id, quest: quest, seconds: seconds, notes: notes, viewportHeight: viewportHeight)
       case .plan: PlanForm()
       case .excuse(let id): ExcuseForm(id: id)
       case .checkin: CheckInForm(viewportHeight: viewportHeight)
@@ -75,11 +75,14 @@ struct SheetShell<Content: View>: View {
         title: LocalizedStringKey(title), actionTitle: LocalizedStringKey(actionTitle),
         confirmDisabled: !valid || store.busy, confirm: save
       )
-      .padding(.horizontal, 24).padding(.vertical, 16)
+      .padding(.horizontal, 22).padding(.vertical, 16)
       RowDivider()
-      Form { content() }.toggleStyle(TrailingSwitchStyle()).formStyle(.grouped).controlSize(.large)
-        .scrollContentBackground(scheme == .light ? .hidden : .automatic)
-        .frame(height: height)
+      WorkspaceDialogBody(maxHeight: height) {
+        WorkspaceFormSection {
+          content()
+        }
+        .toggleStyle(TrailingSwitchStyle()).controlSize(.large)
+      }
     }
     .frame(width: 530)
     .background { if scheme == .light { AppChrome.canvas(scheme: scheme) } }
@@ -155,7 +158,8 @@ struct QuestForm: View {
   @State private var sessions = 1
   @State private var steps: [DraftStep] = []
   @FocusState private var focusedStep: String?
-  private var sessionMinimum: Int { kind == "Habit" ? 7 : 1 }
+  @State private var limitedHabit = false
+  private var sessionMinimum: Int { 1 }
   private var sessionMaximum: Int { kind == "Habit" ? 365 : 10000 }
   @State private var priority = 2
   @State private var difficulty = 1.0
@@ -181,7 +185,7 @@ struct QuestForm: View {
       viewportHeight: viewportHeight, save: save
     ) {
       WorkspaceFormSection {
-        WorkspaceTextField(title: "Title", text: $title)
+        WorkspaceTextField(title: "Title", text: $title, initiallyFocused: true)
         WorkspaceTextField(title: "Outcome", text: $outcome)
       }
       WorkspaceFormSection {
@@ -192,6 +196,7 @@ struct QuestForm: View {
             Label("Add a step", systemImage: "plus").modifier(WorkspaceActionLabel())
           }
           .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
+          .modifier(FormCreateShortcut())
           .disabled(steps.count >= 24)
         }
         ForEach($steps) { $step in
@@ -225,7 +230,7 @@ struct QuestForm: View {
           WorkspaceRow(title: "Skill", symbol: "circle.hexagongrid") {
             WorkspacePicker(
               title: "Skill", selection: $skill,
-              choices: (store.state?.skills ?? []).map { WorkspaceChoice($0.id, Text(verbatim: $0.displayTitle)) })
+              choices: (store.state?.activeSkills ?? []).map { WorkspaceChoice($0.id, Text(verbatim: $0.displayTitle)) })
           }
         }
         RowDivider()
@@ -241,10 +246,23 @@ struct QuestForm: View {
         WorkspaceRow(title: "Time per session", symbol: "clock") {
           DurationInput(title: "Time per session", minutes: $minutes).workspaceFields
         }
-        PlannedSessionInput(
-          title: kind == "Habit" ? "Days to establish" : "Planned sessions",
-          value: $sessions, minimum: sessionMinimum, maximum: sessionMaximum
-        )
+        if kind == "Habit" {
+          Toggle(isOn: Binding(get: { limitedHabit }, set: { enabled in
+            limitedHabit = enabled; sessions = 1
+          })) {
+            WorkspaceFormLabel(title: "Limit duration", symbol: "calendar")
+          }.toggleStyle(TrailingSwitchStyle()).frame(minHeight: 32)
+          if limitedHabit {
+            PlannedSessionInput(title: "Duration in days", value: $sessions, minimum: 1, maximum: sessionMaximum)
+          } else {
+            WorkspaceRow(title: "Duration in days", symbol: "calendar") {
+              Text("∞").font(.system(size: 17, weight: .medium)).frame(width: 100, height: 32)
+                .modifier(WorkspaceInputChrome()).accessibilityLabel("Unlimited")
+            }
+          }
+        } else {
+          PlannedSessionInput(title: "Planned sessions", value: $sessions, minimum: sessionMinimum, maximum: sessionMaximum)
+        }
         WorkspaceRow(title: "Priority", symbol: "flag") {
           WorkspacePicker(title: "Priority", selection: $priority, choices: [
             WorkspaceChoice(1, Text("Low")), WorkspaceChoice(2, Text("Normal")), WorkspaceChoice(3, Text("High")),
@@ -310,9 +328,8 @@ struct QuestForm: View {
         keepLoadedSessions = false
         return
       }
-      let lower = value == "Habit" ? 7 : 1
-      let upper = value == "Habit" ? 365 : 10000
-      sessions = min(upper, max(lower, value == "Habit" && sessions == 1 ? 7 : sessions))
+      if value == "Habit" { limitedHabit = false; sessions = 1 }
+      else { limitedHabit = false; sessions = min(10000, max(1, sessions)) }
     }
   }
   private func appendStep() {
@@ -335,7 +352,8 @@ struct QuestForm: View {
       title = quest.title
       outcome = quest.outcome
       skill = quest.skill_id
-      sessions = quest.sessionTarget
+      limitedHabit = quest.kind == "Habit" && quest.habitDuration > 0
+      sessions = quest.kind == "Habit" ? max(1, quest.habitDuration) : max(1, quest.sessionTarget)
       if quest.kind != kind { keepLoadedSessions = true }
       kind = quest.kind
       minutes = quest.estimate_minutes
@@ -360,9 +378,9 @@ struct QuestForm: View {
     }
     skill =
       store.questDraftSkill.flatMap { id in
-        store.state?.skills.contains(where: { $0.id == id }) == true ? id : nil
+        store.state?.activeSkills.contains(where: { $0.id == id }) == true ? id : nil
       }
-      ?? store.state?.skills.first?.id ?? ""
+      ?? store.state?.activeSkills.first?.id ?? ""
     dependencies = Set([store.questDraftPrerequisite].compactMap { $0 })
     store.questDraftSkill = nil
     store.questDraftPrerequisite = nil
@@ -442,7 +460,7 @@ struct QuestForm: View {
     }
     store.saveQuest(
       id: questID, title: title, outcome: outcome, skillID: skill, kind: kind, priority: priority,
-      minutes: minutes, sessions: sessions, difficulty: difficulty, bonus: bonus,
+      minutes: minutes, sessions: kind == "Habit" && !limitedHabit ? 0 : sessions, difficulty: difficulty, bonus: bonus,
       deadline: hasDeadline ? formatter.string(from: deadline) : nil,
       dependencies: dependencies.sorted(), steps: payload,
       preservedBonus: originalBonus.flatMap { Int($0 / 1000) == bonus ? $0 : nil }
@@ -656,7 +674,7 @@ struct SkillForm: View {
       }
     ) {
       WorkspaceFormSection {
-        WorkspaceTextField(title: "Title", text: $title)
+        WorkspaceTextField(title: "Title", text: $title, initiallyFocused: true)
         RowDivider()
         WorkspaceRow(title: "Category", symbol: "circle.hexagongrid") {
           WorkspacePicker(title: "Category", selection: $domain, choices: [
@@ -770,6 +788,7 @@ struct SkillForm: View {
       Label("Add", systemImage: "plus").modifier(WorkspaceActionLabel())
     }
     .buttonStyle(DashboardOutlineButton()).pointingHandCursor()
+    .modifier(FormCreateShortcut())
     .disabled((focusSection == .applications ? apps.count : sites.count) >= FocusList.limit)
     .workspacePopover(isPresented: $showSiteEditor) { siteEditor }
   }
@@ -779,7 +798,7 @@ struct SkillForm: View {
         title: "Add a website", titleSize: 16, actionTitle: "Add",
         confirmDisabled: siteDraftIsEmpty || sites.count >= FocusList.limit, confirm: confirmSite
       )
-      WorkspaceTextField(title: "Website domain", text: $site, showsLabel: false)
+      WorkspaceTextField(title: "Website domain", text: $site, showsLabel: false, initiallyFocused: true)
         .onChange(of: site) { _ in siteError = false }
         .onSubmit(confirmSite)
         .submitScope()
@@ -836,6 +855,7 @@ struct TargetForm: View {
   @State private var unit = "Minutes"
   @State private var weight = 1.0
   @State private var next = false
+  @FocusState private var firstFieldFocused: Bool
   var body: some View {
     let _ = locale
     SheetShell(
@@ -849,8 +869,8 @@ struct TargetForm: View {
       }
     ) {
       Picker("Skill", selection: $skill) {
-        ForEach(store.state?.skills ?? []) { Text($0.displayTitle).tag($0.id) }
-      }
+        ForEach(store.state?.activeSkills ?? []) { Text($0.displayTitle).tag($0.id) }
+      }.focused($firstFieldFocused)
       if unit == "Minutes" {
         DurationInput(title: "Target", minutes: $value)
       } else {
@@ -873,7 +893,7 @@ struct TargetForm: View {
         }
       }
       Toggle("Next week", isOn: $next)
-    }.onAppear { skill = store.state?.skills.first?.id ?? "" }
+    }.onAppear { skill = store.state?.activeSkills.first?.id ?? ""; firstFieldFocused = true }
   }
 }
 
@@ -884,6 +904,7 @@ struct FinishForm: View {
   let quest: String
   let seconds: Int
   let notes: String
+  let viewportHeight: CGFloat
   @State private var minutes = 0.0
   @State private var result = ""
   @State private var finish = false
@@ -898,10 +919,11 @@ struct FinishForm: View {
   }
   var body: some View {
     let _ = locale
-    SheetShell(
-      title: "Finish session",
+    WorkspaceDialog(
+      title: "Finish session", symbol: "checkmark.circle",
       valid: !manualBlocked && minutes > 0 && minutes <= 1440
-        && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, height: strict || manualBlocked ? 330 : 280,
+        && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      viewportHeight: viewportHeight, preferredBodyHeight: 440,
       save: {
         let presentation = store.sheetGeneration
         store.send(
@@ -935,7 +957,8 @@ struct FinishForm: View {
           HintButton(text: "Strict time is counted by presence detection and cannot be edited.")
         }
       }
-      TextField("Outcome", text: $result, axis: .vertical).lineLimit(3...5)
+      WorkspaceMultilineEditor(text: $result, label: L("Outcome"), initiallyFocused: true)
+        .frame(height: 250).modifier(WorkspaceInputChrome()).accessibilityLabel("Outcome")
       if store.state?.quest(quest)?.kind != "Habit" {
         Toggle(isOn: $finish) {
           HStack(spacing: 5) {
@@ -944,7 +967,7 @@ struct FinishForm: View {
               HintButton(text: "The quest closes on the last planned session.")
             }
           }
-        }.disabled(!canCloseQuest)
+        }.toggleStyle(TrailingSwitchStyle()).disabled(!canCloseQuest)
       }
     }.onAppear {
       minutes = Double(seconds) / 60
@@ -999,6 +1022,7 @@ struct ExcuseForm: View {
   @EnvironmentObject var store: Store
   let id: String?
   @State private var reason = ""
+  @FocusState private var reasonFocused: Bool
   var body: some View {
     let _ = locale
     SheetShell(
@@ -1010,7 +1034,8 @@ struct ExcuseForm: View {
           store.dismissSheet(ifGeneration: presentation)
         }
       }
-    ) { TextField("Reason", text: $reason, axis: .vertical).lineLimit(2...4) }
+    ) { TextField("Reason", text: $reason, axis: .vertical).lineLimit(2...4)
+        .focused($reasonFocused).onAppear { reasonFocused = true } }
   }
 }
 
@@ -1140,9 +1165,17 @@ private struct CheckInSlider: NSViewRepresentable {
     if slider.trackFillColor != fill { slider.trackFillColor = fill }
     slider.setAccessibilityLabel(L(metric.rawTitle))
     slider.setAccessibilityValueDescription(L("%d out of 100", Int(value)))
+    if metric == .energy && !context.coordinator.didFocus {
+      context.coordinator.didFocus = true
+      DispatchQueue.main.async { [weak slider] in
+        guard let slider, let window = slider.window else { return }
+        window.makeFirstResponder(slider)
+      }
+    }
   }
 
   final class Coordinator: NSObject {
+    var didFocus = false
     var value: Binding<Double>
 
     init(value: Binding<Double>) { self.value = value }
@@ -1183,7 +1216,7 @@ struct TextEntryForm: View {
       if command == "verify", let id, store.state?.skillQuestsCompleted(id) == false {
         HintButton(text: "Complete all quests to verify this skill.")
       }
-      WorkspaceMultilineEditor(text: $text, label: L(label)).frame(minHeight: 180).accessibilityLabel(L(label))
+      WorkspaceMultilineEditor(text: $text, label: L(label), initiallyFocused: true).frame(height: 180).accessibilityLabel(L(label))
     }
   }
 }
@@ -1202,7 +1235,7 @@ struct JournalEntryForm: View {
       symbol: "square.and.pencil", valid: valid && draftFile != nil,
       viewportHeight: viewportHeight, preferredBodyHeight: 350, save: save) {
       WorkspaceMultilineEditor(text: $text, label: L("Text"), initiallyFocused: true)
-        .frame(minHeight: 250).modifier(WorkspaceInputChrome()).accessibilityLabel("Text")
+        .frame(height: 250).modifier(WorkspaceInputChrome()).accessibilityLabel("Text")
       if let draftError { Text(verbatim: draftError).font(.caption).foregroundStyle(.red) }
       HStack(spacing: 8) {
         Button { store.sheet = nil } label: {
@@ -1245,5 +1278,14 @@ struct JournalEntryForm: View {
       catch { store.error = error.localizedDescription }
       store.dismissSheet(ifGeneration: presentation)
     }
+  }
+}
+
+
+/// Form-local add actions use the same shortcut preference as the workspace.
+private struct FormCreateShortcut: ViewModifier {
+  @AppStorage("shortcutsEnabled") private var enabled = true
+  func body(content: Content) -> some View {
+    content.keyboardShortcut(enabled ? KeyboardShortcut("t", modifiers: .command) : nil)
   }
 }

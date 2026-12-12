@@ -26,7 +26,7 @@ struct SkillTreeView: View {
     layoutKey = SkillTreeLayout.signature(state.skills)
     unlocked = Set(summary.unlocked_skills)
     questsBySkill = Dictionary(grouping: state.quests, by: \.skill_id)
-    fulfilled = state.fulfilledQuestIDs
+    fulfilled = Set(state.quests.filter { $0.displayStatus == "Completed" }.map(\.id))
     skillIndex = Dictionary(
       state.skills.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   }
@@ -56,7 +56,7 @@ struct SkillTreeView: View {
     }
   }
   private var overallTree: some View {
-    PageFrame {
+    PageFrame(showsIndicators: false) {
       Group {
         if state.skills.isEmpty {
           EmptyState(
@@ -66,9 +66,11 @@ struct SkillTreeView: View {
           ) { store.sheet = .skill }
         } else {
           HStack(alignment: .top, spacing: 0) {
-            graph
+            graph.frame(maxWidth: .infinity, maxHeight: .infinity)
             Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1)
             inspector.frame(width: 280)
+              .frame(maxHeight: .infinity)
+              .background { GraphInspectorBoundary().allowsHitTesting(false) }
           }
         }
       }
@@ -84,6 +86,7 @@ struct SkillTreeView: View {
     route = selected.map { layout.ancestors(of: $0, skills: state.skills) } ?? []
   }
   private func status(_ skill: Skill) -> TreeStatus {
+    if skill.isArchived { return .closed }
     if !unlocked.contains(skill.id) { return .locked }
     return skill.mastery > 0 ? .verified : .available
   }
@@ -118,11 +121,13 @@ struct SkillTreeView: View {
         ) {
           selected = id
         }.contextMenu {
-          Button("Edit") { store.sheet = .editSkill(id) }
-          Button("Delete", role: .destructive) {
-            store.navigate(.skills)
-            store.skillSelection = [id]
-            store.confirmSkillDelete = true
+          if !item.isArchived {
+            Button("Edit") { store.sheet = .editSkill(id) }
+            Button("Delete", role: .destructive) {
+              store.navigate(.skills)
+              store.skillSelection = [id]
+              store.confirmSkillDelete = true
+            }
           }
         }
       }
@@ -155,7 +160,7 @@ struct SkillTreeView: View {
                 horizontal: false, vertical: true)
               if current == .locked { Image(systemName: "lock.fill").help("Locked").accessibilityLabel("Locked") }
               PencilButton(label: "Edit skill") { store.sheet = .editSkill(skill.id) }
-                .disabled(store.busy)
+                .disabled(store.busy || skill.isArchived)
             }
             Text(LocalizedStringKey(treeDomain(skill.domain).title)).font(.system(size: 12))
               .foregroundStyle(
@@ -281,12 +286,13 @@ struct SkillTreeView: View {
 }
 
 private enum TreeStatus: CaseIterable {
-  case available, verified, locked
+  case available, verified, locked, closed
   var title: String {
     switch self {
     case .available: "Available"
     case .verified: "Verified"
     case .locked: "Locked"
+    case .closed: "Closed"
     }
   }
   var symbol: String {
@@ -294,13 +300,14 @@ private enum TreeStatus: CaseIterable {
     case .available: "lock.open"
     case .verified: "checkmark.seal.fill"
     case .locked: "lock.fill"
+    case .closed: "archivebox"
     }
   }
   var color: Color {
     switch self {
     case .available: AppStyle.accent
     case .verified: AppStyle.mint
-    case .locked: .secondary
+    case .locked, .closed: .secondary
     }
   }
 }

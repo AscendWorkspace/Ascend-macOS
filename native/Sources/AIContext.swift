@@ -62,7 +62,7 @@ struct AIContext: Sendable {
     }.map { $0.1 }
     let skillScores = Dictionary(uniqueKeysWithValues: skills.map { ($0.id, relevance($0.title)) })
     let fulfilled = profile || includeProfileStats ? state.fulfilledQuestIDs : []
-    let open = profile || includeProfileStats ? state.quests.filter { !$0.closed && !fulfilled.contains($0.id) } : []
+    let open = profile || includeProfileStats ? state.quests.filter { !$0.libraryClosed && ($0.kind == "Habit" || !fulfilled.contains($0.id)) } : []
     let active = open.filter { $0.status == "Active" || $0.id == state.active?.quest_id }
     let proposed = Set(summary?.proposed ?? [])
     let priorities = open.filter { $0.status != "Paused" }.sorted {
@@ -106,14 +106,12 @@ struct AIContext: Sendable {
     let totals = skills.prefix(complete ? 500 : 16).map { skill -> [String: Any] in
       let rows = bySkill[skill.id] ?? []
       let total = planTotals(rows)
-      return ["skill_id": skill.id, "title": aiBoundedText(skill.title, bytes: 160),
-              "quests_total": total.quests, "planned_sessions_total": total.sessions,
-              "planned_minutes_total": total.minutes]
+      return total.wire.merging(["skill_id": skill.id, "title": aiBoundedText(skill.title, bytes: 160)]) { _, new in new }
     }
     if !bulk {
       snapshot["skill_plan_totals"] = totals
       let total = planTotals(state.quests)
-      snapshot["profile_plan_totals"] = ["quests_total": total.quests, "planned_sessions_total": total.sessions, "planned_minutes_total": total.minutes]
+      snapshot["profile_plan_totals"] = total.wire
     }
     if let updateIDs = requiredScope?.updateIDs {
       if updateIDs.count == state.quests.count { snapshot["required_update_all"] = true }
@@ -169,6 +167,7 @@ struct AIContext: Sendable {
     let (skillRows, skillIDs) = try bounded(Array(skills.prefix(complete ? 500 : bulk ? 25 : 16))) { skill in
       var row: [String: Any] = ["id": skill.id, "title": aiBoundedText(skill.title, bytes: 160),
         "mastery": skill.mastery, "domain": skill.domain]
+      if skill.isArchived { row["archived"] = true }
       if profile || includeProfileStats { row["xp"] = Double(skill.xp_milli) / 1_000 }
       if !profile { row["prerequisites"] = Array(skill.prerequisites.prefix(12)) }
       return row
@@ -185,18 +184,26 @@ struct AIContext: Sendable {
       if profile {
         return ["id": quest.id, "title": aiBoundedText(quest.title, bytes: 160), "skill_id": quest.skill_id,
           "status": quest.status, "fulfilled": fulfilled.contains(quest.id), "priority": quest.priority,
-          "deadline": quest.deadline ?? ""]
+          "deadline": quest.deadline ?? "", "kind": quest.kind, "daily_status": quest.displayStatus,
+          "minutes_per_session": quest.estimate_minutes, "planned_sessions": quest.aiSessionTarget]
       }
       var row: [String: Any] = ["id": quest.id, "title": complete && !bulk ? quest.title : aiBoundedText(quest.title, bytes: bulk ? 75 : 200),
         "status": quest.status, "skill_id": quest.skill_id, "dependencies": quest.dependencies,
         "has_history": protected.contains(quest.id), "active_session": state.active?.quest_id == quest.id]
       if !bulk { row["kind"] = quest.kind }
+      if quest.kind == "Habit" {
+        row["kind"] = quest.kind
+        row["daily_status"] = quest.displayStatus
+        row["minutes_per_session"] = quest.estimate_minutes
+        row["planned_sessions"] = quest.aiSessionTarget
+        row["unlimited"] = quest.habitDuration == 0
+      }
       if !bulk && (!compactUntouched || economical) { row["dependent_count"] = dependentCounts[quest.id, default: 0] }
       if economical && !bulk {
         // Keep exact graph and schedule facts even for compact records.
         row["minutes_per_session"] = quest.estimate_minutes
-        row["planned_sessions"] = quest.sessionTarget
-        row["planned_minutes_total"] = Int64(quest.estimate_minutes) * Int64(quest.sessionTarget)
+        row["planned_sessions"] = quest.aiSessionTarget
+        row["planned_minutes_total"] = quest.kind == "Habit" && quest.habitDuration == 0 ? NSNull() as Any : Int64(quest.estimate_minutes) * Int64(quest.aiSessionTarget) as Any
         row["priority"] = quest.priority
         row["difficulty"] = quest.difficulty
         row["deadline"] = quest.deadline ?? ""
@@ -209,8 +216,8 @@ struct AIContext: Sendable {
         row["outcome"] = complete ? quest.outcome : aiBoundedText(quest.outcome, bytes: 400)
         if !complete && quest.outcome.utf8.count > 400 { row["outcome_shortened"] = true }
         row["minutes_per_session"] = quest.estimate_minutes
-        row["planned_sessions"] = quest.sessionTarget
-        row["planned_minutes_total"] = Int64(quest.estimate_minutes) * Int64(quest.sessionTarget)
+        row["planned_sessions"] = quest.aiSessionTarget
+        row["planned_minutes_total"] = quest.kind == "Habit" && quest.habitDuration == 0 ? NSNull() as Any : Int64(quest.estimate_minutes) * Int64(quest.aiSessionTarget) as Any
         row["difficulty"] = quest.difficulty
         row["priority"] = quest.priority
         row["bonus_milli"] = quest.bonus_milli
@@ -306,7 +313,7 @@ struct AIContext: Sendable {
     let skillIndices = Dictionary(uniqueKeysWithValues: skills.enumerated().map { ($0.element.id, $0.offset) })
     let skillRows: [[String: Any]] = skills.map { skill in
       ["id": skill.id, "title": skill.title, "domain": skill.domain,
-       "mastery": skill.mastery, "prerequisites": skill.prerequisites]
+       "mastery": skill.mastery, "prerequisites": skill.prerequisites, "archived": skill.isArchived]
     }
     let protected = protectedQuests(state)
     var dependentCounts: [String: Int] = [:]
@@ -314,16 +321,15 @@ struct AIContext: Sendable {
     let included = Dictionary(grouping: state.quests, by: \.skill_id)
     let totals: [[String: Any]] = skills.map { skill in
       let total = planTotals(included[skill.id] ?? [])
-      return ["skill_id": skill.id, "title": skill.title, "quests_total": total.quests,
-              "planned_sessions_total": total.sessions, "planned_minutes_total": total.minutes]
+      return total.wire.merging(["skill_id": skill.id, "title": skill.title]) { _, new in new }
     }
     let total = planTotals(state.quests)
-    let columns = ["id", "title", "skill_index", "status", "dependencies", "has_history", "active_session", "dependent_count", "minutes_per_session", "planned_sessions", "priority", "difficulty", "kind", "deadline", "bonus_milli"]
+    let columns = ["id", "title", "skill_index", "status", "dependencies", "has_history", "active_session", "dependent_count", "minutes_per_session", "planned_sessions", "priority", "difficulty", "kind", "deadline", "bonus_milli", "daily_status"]
     var snapshot: [String: Any] = ["skills": skillRows, "skills_total": skills.count,
       "skills_in_snapshot": skills.count, "skills_list_complete": true,
       "quest_columns": columns, "quest_details_omitted": true, "quests_total": state.quests.count,
       "daily_minutes": state.settings.daily_minutes, "skill_plan_totals": totals,
-      "profile_plan_totals": ["quests_total": total.quests, "planned_sessions_total": total.sessions, "planned_minutes_total": total.minutes] as [String: Any]]
+      "profile_plan_totals": total.wire]
     if let focusSkill { snapshot["suggested_skill_id"] = focusSkill }
     if let summary { snapshot["today"] = summary.today }
     var remaining = 74_000 - (try JSONSerialization.data(withJSONObject: snapshot).count)
@@ -333,7 +339,7 @@ struct AIContext: Sendable {
       guard let skillIndex = skillIndices[q.skill_id] else { throw AIProblem("Invalid large-plan outline.") }
       let row: [Any] = [q.id, q.title, skillIndex, q.status, q.dependencies,
                         protected.contains(q.id), state.active?.quest_id == q.id, dependentCounts[q.id, default: 0],
-                        q.estimate_minutes, q.sessionTarget, q.priority, q.difficulty, q.kind, q.deadline ?? "", q.bonus_milli]
+                        q.estimate_minutes, q.aiSessionTarget, q.priority, q.difficulty, q.kind, q.deadline ?? "", q.bonus_milli, q.displayStatus]
       remaining -= try JSONSerialization.data(withJSONObject: row).count + 1
       guard remaining >= 0 else { throw AIProblem("Too many quests for a complete bulk plan. Specify a smaller set.") }
       rows.append(row); ids.insert(q.id)
@@ -391,11 +397,34 @@ struct AIContext: Sendable {
     let minutes: Int64
     let sessions: Int64
     let quests: Int
+    let unlimitedQuests: Int
+    let unlimitedMinutesPerDay: Int64
+    let recurringQuests: Int
+    let recurringMinutesPerDay: Int64
+    var wire: [String: Any] {
+      var row: [String: Any] = ["quests_total": quests, "planned_sessions_total": sessions, "planned_minutes_total": minutes]
+      if recurringQuests > 0 {
+        row["recurring_quests"] = recurringQuests
+        row["recurring_minutes_per_day"] = recurringMinutesPerDay
+      }
+      if unlimitedQuests > 0 {
+        row["unlimited_daily_quests"] = unlimitedQuests
+        row["unlimited_daily_minutes"] = unlimitedMinutesPerDay
+      }
+      return row
+    }
   }
   static func planTotals(_ rows: [Quest]) -> PlanTotals {
     let included = rows.filter { $0.status != "Cancelled" && $0.status != "Missed" }
-    return PlanTotals(minutes: included.reduce(Int64(0)) { $0 + Int64($1.sessionTarget) * Int64($1.estimate_minutes) },
-      sessions: included.reduce(Int64(0)) { $0 + Int64($1.sessionTarget) }, quests: included.count)
+    let finite = included.filter { $0.kind != "Habit" || $0.habitDuration > 0 }
+    let recurring = included.filter { $0.kind == "Habit" && !$0.closed && $0.status != "Paused" }
+    let unlimited = recurring.filter { $0.habitDuration == 0 }
+    // Finite totals are the original planned duration, not remaining time.
+    // Recurring load includes today's completed habits, which repeat tomorrow.
+    return PlanTotals(minutes: finite.reduce(Int64(0)) { $0 + Int64($1.aiSessionTarget) * Int64($1.estimate_minutes) },
+      sessions: finite.reduce(Int64(0)) { $0 + Int64($1.aiSessionTarget) }, quests: included.count,
+      unlimitedQuests: unlimited.count, unlimitedMinutesPerDay: unlimited.reduce(0) { $0 + Int64($1.estimate_minutes) },
+      recurringQuests: recurring.count, recurringMinutesPerDay: recurring.reduce(0) { $0 + Int64($1.estimate_minutes) })
   }
   static func explicitlyNamedSkills(_ prompt: String, state: GameState) -> [Skill] {
     let words = aiWords(prompt)
@@ -408,7 +437,17 @@ struct AIContext: Sendable {
     state.quests.filter { $0.status != "Cancelled" && $0.status != "Missed" }
   }
   static func planTotalsText(_ totals: PlanTotals, language: AppLanguage) -> String {
-    aiLocalized(language, "Current plan: %lld h %lld min, %lld sessions, %d quests.", totals.minutes / 60, totals.minutes % 60, totals.sessions, totals.quests)
+    aiLocalized(language, "Current plan: %lld h %lld min, %lld sessions, %d quests.", totals.minutes / 60, totals.minutes % 60, totals.sessions, totals.quests) + recurringPlanText(totals, language: language)
+  }
+  private static func recurringPlanText(_ totals: PlanTotals, language: AppLanguage) -> String {
+    var result = ""
+    if totals.recurringQuests > 0 {
+      result += " " + aiLocalized(language, "Recurring load: %lld min/day (%d daily quests).", totals.recurringMinutesPerDay, totals.recurringQuests)
+    }
+    if totals.unlimitedQuests > 0 {
+      result += " " + aiLocalized(language, "%d unlimited daily quests (%lld min/day); no finite total for them.", totals.unlimitedQuests, totals.unlimitedMinutesPerDay)
+    }
+    return result
   }
   // Resolve the scope of a total-plan question independently of recent writes.
   // A short follow-up inherits the scope of the last total question, not the
@@ -460,7 +499,7 @@ struct AIContext: Sendable {
       guard let skill = state.skills.first(where: { $0.id == id }) else { return nil }
       let totals = planTotals(state.quests.filter { $0.skill_id == id })
       return aiLocalized(language, "Current plan for %@: %lld h %lld min, %lld sessions, %d quests.",
-        aiPlainMarkdown(skill.title), totals.minutes / 60, totals.minutes % 60, totals.sessions, totals.quests)
+        aiPlainMarkdown(skill.title), totals.minutes / 60, totals.minutes % 60, totals.sessions, totals.quests) + recurringPlanText(totals, language: language)
     }
   }
 
@@ -478,7 +517,10 @@ struct AIContext: Sendable {
     guard skills.count <= 1 else { return nil }
     let rows = currentPlanRows(state).filter { row in skills.first.map { row.skill_id == $0.id } ?? true }
     var lines = rows.prefix(500).map { q in
-      "- " + aiLocalized(language, "%@: %d min per session × %d = %lld min total.", aiPlainMarkdown(q.title), q.estimate_minutes, q.sessionTarget, Int64(q.estimate_minutes) * Int64(q.sessionTarget))
+      if q.kind == "Habit" && q.habitDuration == 0 {
+        return "- " + aiLocalized(language, "%@: %d min/day, unlimited duration.", aiPlainMarkdown(q.title), q.estimate_minutes)
+      }
+      return "- " + aiLocalized(language, "%@: %d min per session × %d = %lld min total.", aiPlainMarkdown(q.title), q.estimate_minutes, q.aiSessionTarget, Int64(q.estimate_minutes) * Int64(q.aiSessionTarget))
     }
     if rows.count > 500 { lines.append(aiLocalized(language, "Other entries: %d.", rows.count - 500)) }
     lines.append(planTotalsText(planTotals(rows), language: language))
@@ -600,10 +642,14 @@ struct AIContext: Sendable {
     for skill in state.skills.prefix(80) {
       let rows = bySkill[skill.id] ?? []
       lines.append("- " + aiPlainMarkdown(skill.title) + ": " + planTotalsText(planTotals(rows), language: language))
-      let groups = Dictionary(grouping: rows, by: { "\($0.estimate_minutes):\($0.sessionTarget)" })
+      let groups = Dictionary(grouping: rows, by: { "\($0.kind):\($0.estimate_minutes):\($0.aiSessionTarget)" })
       for key in groups.keys.sorted().prefix(40) {
         guard let group = groups[key], let first = group.first else { continue }
-        lines.append("  - " + aiLocalized(language, "%d quests: %d min per session × %d sessions.", group.count, first.estimate_minutes, first.sessionTarget))
+        if first.kind == "Habit" && first.habitDuration == 0 {
+          lines.append("  - " + aiLocalized(language, "%d daily quests: %d min/day each, unlimited duration.", group.count, first.estimate_minutes))
+        } else {
+          lines.append("  - " + aiLocalized(language, "%d quests: %d min per session × %d sessions.", group.count, first.estimate_minutes, first.aiSessionTarget))
+        }
       }
       if groups.count > 40 { lines.append(aiLocalized(language, "Other entries: %d.", groups.count - 40)) }
     }
@@ -628,10 +674,10 @@ struct AIContext: Sendable {
 
   static func preferredQuestSkill(state: GameState, focusedSkill: String?, referencedQuests: Set<String>,
                                  previousRequest: String?) -> String? {
-    let ids = Set(state.skills.map(\.id))
+    let ids = Set(state.activeSkills.map(\.id))
     if let previousRequest {
       let words = aiWords(previousRequest)
-      let mentioned = state.skills.filter { skill in
+      let mentioned = state.activeSkills.filter { skill in
         let title = aiWords(skill.title)
         return !title.isEmpty && words.indices.contains { words[$0...].starts(with: title) }
       }
@@ -646,41 +692,10 @@ struct AIContext: Sendable {
     return ids.count == 1 ? ids.first : nil
   }
 
-#if ASCEND_LEGACY_ROUTING_TESTS
-  static func routingCatalog(state: GameState, prompt: String, history: [AIMessage]) throws -> String {
-    let terms = Set(aiWords(prompt) + history.suffix(4).flatMap { aiWords($0.content) })
-    let skills = state.skills.map { ["id": $0.id, "title": aiBoundedText($0.title, bytes: 160)] }
-    let skillIDs = Set(state.skills.filter { !terms.isDisjoint(with: aiWords($0.title)) }.map(\.id))
-    var ranked: [(index: Int, score: Int, quest: Quest)] = []
-    for (index, quest) in state.quests.enumerated() {
-      let titleScore = terms.intersection(aiWords(quest.title)).count * 4
-      let skillScore = skillIDs.contains(quest.skill_id) ? 2 : 0
-      ranked.append((index, titleScore + skillScore, quest))
-    }
-    ranked.sort { lhs, rhs in lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score > rhs.score }
-    let skillIndices: [String: Int] = Dictionary(uniqueKeysWithValues: state.skills.enumerated().map { ($0.element.id, $0.offset) })
-    let columns = ["id", "title", "skill_index", "status"]
-    var rows: [[Any]] = []
-    var remaining = 39_000 - (try JSONSerialization.data(withJSONObject: skills).count)
-    for entry in ranked {
-      let quest = entry.quest
-      guard let skillIndex = skillIndices[quest.skill_id] else { continue }
-      let row: [Any] = [quest.id, aiBoundedText(quest.title, bytes: 160), skillIndex, quest.status]
-      remaining -= try JSONSerialization.data(withJSONObject: row).count + 1
-      if remaining < 0 { break }
-      rows.append(row)
-    }
-    let data = try JSONSerialization.data(withJSONObject: ["skills": skills, "quest_columns": columns, "quest_rows": rows,
-      "quests_total": state.quests.count, "quest_list_complete": rows.count == state.quests.count], options: [.sortedKeys])
-    guard data.count <= 40_000 else { throw AIProblem("Too many quests for a complete bulk plan. Specify a smaller set.") }
-    return String(decoding: data, as: UTF8.self)
-  }
-
-#endif
   static func dialogueSkill(state: GameState, history: [AIMessage]) -> String? {
     for turn in history.reversed() where turn.role == "user" && turn.localOnly != true {
       let words = aiWords(turn.content)
-      let matching = state.skills.filter { skill in
+      let matching = state.activeSkills.filter { skill in
         let title = aiWords(skill.title)
         return !title.isEmpty && words.indices.contains { words[$0...].starts(with: title) }
       }
@@ -753,22 +768,12 @@ struct AIContext: Sendable {
   }
 
   static func validate(_ batch: AIQuestBatch, state: GameState) throws -> Set<String> {
-    let protected = protectedQuests(state)
-    let recovery = Set(state.skills.filter { $0.domain == "Recovery" }.map(\.id))
-    let ids = try batch.validate(skillIDs: Set(state.skills.map(\.id)),
+    // Only assemble the preview and classify removals. The Rust transaction
+    // is the authority for archived skills, history, status and reward rules.
+    return try batch.validate(skillIDs: Set(state.skills.map(\.id)),
       graph: Dictionary(uniqueKeysWithValues: state.quests.map { ($0.id, $0.dependencies) }),
-      activeID: state.active?.quest_id, protectedIDs: protected,
-      habitIDs: Set(state.quests.filter { $0.kind == "Habit" }.map(\.id)), recoverySkills: recovery,
-      recoveryQuestIDs: Set(state.quests.filter { recovery.contains($0.skill_id) }.map(\.id)),
-      completedSteps: Dictionary(uniqueKeysWithValues: state.quests.map { ($0.id, $0.questSteps.filter(\.done).map(\.title)) }),
-      previousSessions: Dictionary(uniqueKeysWithValues: state.quests.map { ($0.id, $0.sessionTarget) }),
-      currentSkills: Dictionary(uniqueKeysWithValues: state.quests.map { ($0.id, $0.skill_id) }),
-      sessionQuestIDs: Set(state.sessions.map(\.quest_id)),
-      currentStatuses: Dictionary(uniqueKeysWithValues: state.quests.map { ($0.id, $0.status) }),
-      currentStepCounts: Dictionary(uniqueKeysWithValues: state.quests.map { ($0.id, $0.questSteps.count) }),
-      currentKinds: Dictionary(uniqueKeysWithValues: state.quests.map { ($0.id, $0.kind) }),
-      currentBonuses: Dictionary(uniqueKeysWithValues: state.quests.map { ($0.id, Int(clamping: $0.bonus_milli)) }))
-    return ids
+      activeID: state.active?.quest_id, protectedIDs: protectedQuests(state),
+      currentStepCounts: Dictionary(uniqueKeysWithValues: state.quests.map { ($0.id, $0.questSteps.count) }))
   }
 }
 
@@ -786,48 +791,5 @@ func aiPlainMarkdown(_ value: String) -> String {
   return value.components(separatedBy: .newlines).joined(separator: " ").reduce(into: "") { text, character in
     if special.contains(character) { text.append("\\") }
     text.append(character)
-  }
-}
-
-func aiLocalReply(_ intent: AIIntent, sharing: Bool, state: GameState?, summary: Summary?, prompt: String) -> String? {
-  let language = aiDialogueLanguage(prompt)
-  switch intent {
-  case .outOfScope:
-    return aiLocalized(language, "ASCEND only assists with tasks inside the app.")
-  case .capabilities(let capability):
-    return aiLocalized(language, capability.message)
-  case .write where !sharing:
-    return aiLocalized(language, "Enable context in the AI chat options to propose quest changes.")
-  case .read(let action?) where action != .deletion && !sharing:
-    return aiLocalized(language, "ASCEND context sharing is off. Enable it in Settings to use your current profile data.")
-  case .read(let action?) where action != .deletion && state == nil:
-    return aiLocalized(language, "ASCEND profile data is unavailable. Try again after the profile loads.")
-  case .read(let action?):
-    return aiLocalAnswer(action, state: sharing ? state : nil, summary: sharing ? summary : nil, prompt: prompt)
-  default:
-    return nil
-  }
-}
-
-func aiLocalAnswer(_ read: AILocalRead, state: GameState?, summary: Summary?, prompt: String) -> String? {
-  let language = aiDialogueLanguage(prompt)
-  if read == .deletion {
-    return aiLocalized(language, "Quests without history can be deleted. Quests with sessions, plans or completed steps are retained as closed records. Update the dependencies of any quests that refer to a removed quest.")
-  }
-  guard let state else { return nil }
-  func list(_ titles: [String]) -> String {
-    let shown = titles.prefix(500).map { "- " + aiPlainMarkdown(aiBoundedText($0, bytes: 180)) }
-    let other = titles.count - shown.count
-    return shown.joined(separator: "\n") + (other > 0 ? "\n\n" + aiLocalized(language, "Other entries: %d.", other) : "")
-  }
-  switch read {
-  case .questCount: return aiLocalized(language, "Quests: %d.", state.quests.count)
-  case .quests: return state.quests.isEmpty ? aiLocalized(language, "No quests.") : list(state.quests.map(\.title))
-  case .skills: return state.skills.isEmpty ? aiLocalized(language, "No skills.") : list(state.skills.map(\.title))
-  case .progress:
-    let complete = state.fulfilledQuestIDs.count
-    let level = summary.map { aiLocalized(language, "Level %d.", $0.level) + " " } ?? ""
-    return level + aiLocalized(language, "Completed quests: %d of %d. Sessions: %d.", complete, state.quests.count, state.sessions.count)
-  case .deletion, .profile: return nil
   }
 }

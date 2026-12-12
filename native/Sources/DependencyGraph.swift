@@ -88,7 +88,7 @@ struct DependencyGraph<Node: View>: View {
         .background {
           GraphInputMonitor(enabled: !inputBlocked, onPan: { camera.pan(by: $0) }, onZoom: { factor, point in
             camera.zoom(to: camera.zoom * factor, around: point)
-          }).allowsHitTesting(false)
+          }).frame(width: size.width, height: size.height).allowsHitTesting(false)
         }
         .onAppear {
           viewportSize = size
@@ -238,10 +238,23 @@ private struct GraphInputMonitor: NSViewRepresentable {
   static func dismantleNSView(_ view: GraphInputTarget, coordinator: ()) { view.stop() }
 }
 
+/// Marks the right-hand inspector as a separate scroll region, even when an
+/// AppKit hosting view reports a larger visible rectangle than the graph itself.
+struct GraphInspectorBoundary: NSViewRepresentable {
+  func makeNSView(context: Context) -> GraphInputTarget {
+    let view = GraphInputTarget()
+    view.isInspector = true
+    return view
+  }
+  func updateNSView(_ view: GraphInputTarget, context: Context) {}
+  static func dismantleNSView(_ view: GraphInputTarget, coordinator: ()) { view.stop() }
+}
+
 /// Also consulted by the workspace back-swipe monitor so it cannot steal graph pans.
 final class GraphInputTarget: NSView {
   private static let targets = NSHashTable<GraphInputTarget>.weakObjects()
   var interactionEnabled = true
+  var isInspector = false
   var onPan: (CGSize) -> Void = { _ in }
   var onZoom: (CGFloat, CGPoint) -> Void = { _, _ in }
   private var monitor: Any?
@@ -252,6 +265,7 @@ final class GraphInputTarget: NSView {
     stop()
     guard window != nil else { return }
     Self.targets.add(self)
+    guard !isInspector else { return }
     monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { [weak self] event in
       let handled = MainActor.assumeIsolated { self?.handle(event) == true }
       return handled ? nil : event
@@ -261,13 +275,18 @@ final class GraphInputTarget: NSView {
     guard interactionEnabled, let window, event.window === window, window.attachedSheet == nil,
       !isHiddenOrHasHiddenAncestor else { return nil }
     let point = convert(event.locationInWindow, from: nil)
-    return visibleRect.contains(point) ? point : nil
+    return bounds.contains(point) && visibleRect.contains(point) ? point : nil
+  }
+  private static func inspectorContains(_ event: NSEvent) -> Bool {
+    targets.allObjects.contains { $0.isInspector && $0.point(for: event) != nil }
   }
   static func contains(_ event: NSEvent) -> Bool {
+    // The back-swipe monitor must also leave inspector scrolling alone.
     targets.allObjects.contains { $0.point(for: event) != nil }
   }
   private func handle(_ event: NSEvent) -> Bool {
-    guard let point = point(for: event) else { return false }
+    guard !isInspector, !Self.inspectorContains(event),
+      let point = point(for: event) else { return false }
     if event.type == .magnify {
       onZoom(max(0.1, 1 + event.magnification), point)
     } else if event.hasPreciseScrollingDeltas

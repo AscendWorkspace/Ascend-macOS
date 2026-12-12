@@ -18,7 +18,9 @@ fn quest(state: &GameState, kind: QuestKind) -> Quest {
         kind,
         priority: 3,
         estimate_minutes: 25,
-        planned_sessions: 1,
+        planned_sessions: if kind == QuestKind::Habit { 0 } else { 1 },
+        habit_duration_limited: false,
+        habit_duration_start: None,
         difficulty: 1.0,
         bonus_milli: 0,
         deadline: None,
@@ -276,9 +278,9 @@ fn editing_a_quest_keeps_saved_progress_and_steps_can_change() {
 }
 
 #[test]
-fn habit_rewards_are_flat_and_their_time_still_spends_the_shared_day() {
+fn habit_rewards_scale_with_difficulty_and_their_time_still_spends_the_shared_day() {
     let mut state = setup();
-    for (count, expected) in [(1, 7), (6, 7), (7, 7), (365, 365)] {
+    for (count, expected) in [(0, 0), (1, 1), (6, 6), (7, 7), (365, 365)] {
         let mut habit = quest(&state, QuestKind::Habit);
         habit.planned_sessions = count;
         let id = habit.id;
@@ -315,7 +317,7 @@ fn habit_rewards_are_flat_and_their_time_still_spends_the_shared_day() {
     allowed.difficulty = 2.0;
     let recovery_habit = allowed.id;
     state.create_quest(allowed).unwrap();
-    assert_eq!(state.complete(completion(recovery_habit)).unwrap(), 1_000);
+    assert_eq!(state.complete(completion(recovery_habit)).unwrap(), 2_000);
 
     let mut filler = quest(&state, QuestKind::Daily);
     filler.estimate_minutes = 240;
@@ -332,7 +334,7 @@ fn habit_rewards_are_flat_and_their_time_still_spends_the_shared_day() {
     state.create_quest(after_pool).unwrap();
     let mut marked = completion(after_id);
     marked.day += Duration::days(1);
-    assert_eq!(state.complete(marked).unwrap(), 1_000);
+    assert_eq!(state.complete(marked).unwrap(), 2_000);
 
     let mut same_day = completion(after_id);
     same_day.day += Duration::days(1);
@@ -379,60 +381,37 @@ fn a_zero_xp_habit_still_counts_and_spends_credited_time() {
 }
 
 #[test]
-fn habit_length_follows_the_saved_target_and_a_missed_habit_can_resume() {
-    let mut legacy = setup();
-    let mut habit = quest(&legacy, QuestKind::Habit);
-    habit.planned_sessions = 1;
-    let id = habit.id;
-    legacy.quests.push(habit);
-    legacy.validate().unwrap();
-    for index in 0..6 {
-        let mut logged = completion(id);
-        logged.day = day() + Duration::days(index);
-        legacy.complete(logged).unwrap();
-    }
-    assert!(!legacy.quest_fulfilled(&legacy.quests[0]));
-    let mut seventh = completion(id);
-    seventh.day = day() + Duration::days(6);
-    legacy.complete(seventh).unwrap();
-    assert!(legacy.quest_fulfilled(&legacy.quests[0]));
+fn habit_duration_is_calendar_days_and_legacy_habits_keep_repeating() {
+    let mut state = setup();
+    let mut legacy = quest(&state, QuestKind::Habit);
+    legacy.planned_sessions = 7;
+    legacy.created_at = day().and_hms_opt(12, 0, 0).unwrap().and_local_timezone(chrono::Local).single().unwrap().with_timezone(&Utc);
+    let legacy_id = legacy.id;
+    state.quests.push(legacy);
+    let mut old = completion(legacy_id);
+    old.day += Duration::days(30);
+    state.complete(old).unwrap();
+    assert!(!GameState::habit_ended(&state.quests[0], day() + Duration::days(31)));
 
-    let mut longer = setup();
-    let mut habit = quest(&longer, QuestKind::Habit);
-    habit.planned_sessions = 10;
-    let id = habit.id;
-    longer.create_quest(habit).unwrap();
-    for index in 0..9 {
-        let mut logged = completion(id);
-        logged.day = day() + Duration::days(index);
-        longer.complete(logged).unwrap();
-    }
-    assert!(!longer.quest_fulfilled(&longer.quests[0]));
+    let mut limited = quest(&state, QuestKind::Habit);
+    limited.planned_sessions = 2;
+    limited.created_at = state.quests[0].created_at;
+    let id = limited.id;
+    state.create_quest(limited).unwrap();
+    assert!(!GameState::habit_ended(&state.quests[1], day()));
+    state.complete(completion(id)).unwrap();
+    let tomorrow = day() + Duration::days(1);
+    assert_eq!(state.quest_status_on(&state.quests[1], tomorrow), Status::Planned);
+    let after = tomorrow + Duration::days(1);
+    assert_eq!(state.quest_status_on(&state.quests[1], after), Status::Missed);
+    let mut late = completion(id);
+    late.day = after;
+    assert!(state.complete(late).is_err());
     let mut last = completion(id);
-    last.day = day() + Duration::days(9);
-    longer.complete(last).unwrap();
-    assert!(longer.quest_fulfilled(&longer.quests[0]));
-
-    let mut missed = setup();
-    let mut habit = quest(&missed, QuestKind::Habit);
-    habit.deadline = Some(day() + Duration::days(5));
-    let id = habit.id;
-    missed.create_quest(habit).unwrap();
-    for index in 0..6 {
-        let mut logged = completion(id);
-        logged.day = day() + Duration::days(index);
-        missed.complete(logged).unwrap();
-    }
-    missed.settle_deadlines(day() + Duration::days(6));
-    assert_eq!(missed.quests[0].status, Status::Missed);
-    let mut blocked = completion(id);
-    blocked.day = day() + Duration::days(6);
-    assert!(missed.complete(blocked.clone()).is_err());
-    missed.set_quest_status(id, Status::Planned).unwrap();
-    missed.complete(blocked).unwrap();
-    assert!(missed.quest_fulfilled(&missed.quests[0]));
-    missed.settle_deadlines(day() + Duration::days(6));
-    assert_eq!(missed.quests[0].status, Status::Planned);
+    last.day = tomorrow;
+    state.complete(last).unwrap();
+    assert_eq!(state.quest_status_on(&state.quests[1], after), Status::Completed);
+    state.validate().unwrap();
 }
 
 #[test]
@@ -801,97 +780,6 @@ fn second_quest(state: &GameState, id: Id) -> Quest {
     quest
 }
 
-#[test]
-fn plan_weights_use_priority_and_precision_uses_work_up_to_the_plan_day() {
-    let mut weights = setup();
-    weights.plans.push(plan(
-        day() - Duration::days(1),
-        vec![
-            (Id::new_v4(), 1.0, 120, false),
-            (Id::new_v4(), 3.0, 5, true),
-        ],
-    ));
-    near(
-        discipline::calculate(&weights, day()).score.unwrap(),
-        100.0 * (0.7 * 0.75) / 0.9,
-    );
-
-    let mut stability = setup();
-    stability.plans.push(plan(
-        day() - Duration::days(1),
-        vec![
-            (Id::new_v4(), 1.0, 25, true),
-            (Id::new_v4(), 1.0, 25, false),
-        ],
-    ));
-    near(
-        discipline::calculate(&stability, day()).score.unwrap(),
-        100.0 * 0.35 / 0.9,
-    );
-
-    let mut earlier = setup();
-    let mut task = quest(&earlier, QuestKind::Daily);
-    task.planned_sessions = 2;
-    let id = task.id;
-    earlier.create_quest(task).unwrap();
-    let mut first = completion(id);
-    first.day -= Duration::days(1);
-    first.seconds = 20 * 60;
-    first.finish_quest = false;
-    earlier.complete(first).unwrap();
-    earlier.commit_plan(day(), &[id]).unwrap();
-    let mut second = completion(id);
-    second.seconds = 10 * 60;
-    earlier.complete(second).unwrap();
-    near(
-        discipline::calculate(&earlier, day()).precision,
-        25.0 / 30.0,
-    );
-
-    let mut later = setup();
-    let task = quest(&later, QuestKind::Daily);
-    let id = task.id;
-    later.create_quest(task).unwrap();
-    later.commit_plan(day(), &[id]).unwrap();
-    let mut fast = completion(id);
-    fast.seconds = 10 * 60;
-    later.complete(fast).unwrap();
-    later.sessions.push(Session {
-        id: Id::new_v4(),
-        quest_id: id,
-        skill_id: later.skills[0].id,
-        day: day() + Duration::days(1),
-        completed_at: Utc::now(),
-        utc_offset_seconds: 0,
-        seconds: 40 * 60,
-        credited_seconds: 40 * 60,
-        estimate_minutes: 25,
-        difficulty: 1.0,
-        reward_milli: 0,
-        explanation: String::new(),
-        result: "Уже после дня плана".into(),
-        completed_quest: false,
-        strict: false,
-    });
-    assert_eq!(discipline::calculate(&later, day()).precision, 1.0);
-
-    let mut exact = setup();
-    let task = quest(&exact, QuestKind::Daily);
-    let id = task.id;
-    exact.create_quest(task).unwrap();
-    exact.commit_plan(day() - Duration::days(1), &[id]).unwrap();
-    let mut on_time = completion(id);
-    on_time.day -= Duration::days(1);
-    on_time.seconds = 25 * 60;
-    exact.complete(on_time).unwrap();
-    assert_eq!(discipline::calculate(&exact, day()).precision, 1.0);
-    exact.sessions[0].seconds = 25 * 60 + 1;
-    near(
-        discipline::calculate(&exact, day()).precision,
-        1_500.0 / 1_501.0,
-    );
-}
-
 fn plan(day: NaiveDate, items: Vec<(Id, f64, u32, bool)>) -> DailyPlan {
     DailyPlan {
         day,
@@ -912,230 +800,61 @@ fn plan(day: NaiveDate, items: Vec<(Id, f64, u32, bool)>) -> DailyPlan {
 }
 
 #[test]
-fn discipline_window_rest_and_excuses_follow_the_score_rules() {
-    let mut old = setup();
-    old.plans.push(plan(
-        day() - Duration::days(28),
-        vec![(Id::new_v4(), 1.0, 25, true)],
-    ));
-    assert_eq!(discipline::calculate(&old, day()).score, None);
-    let mut kept = setup();
-    kept.plans.push(plan(
-        day() - Duration::days(27),
-        vec![(Id::new_v4(), 1.0, 25, true)],
-    ));
-    near(discipline::calculate(&kept, day()).score.unwrap(), 100.0);
-
-    let mut today = setup();
-    let task = quest(&today, QuestKind::Daily);
-    let id = task.id;
-    today.create_quest(task).unwrap();
-    today.commit_plan(day(), &[id]).unwrap();
-    assert_eq!(discipline::calculate(&today, day()).score, None);
-    today.complete(completion(id)).unwrap();
-    near(discipline::calculate(&today, day()).score.unwrap(), 100.0);
-    assert!(discipline::calculate(&today, day()).preliminary);
-
-    let mut week = setup();
-    for offset in 1..=7 {
-        week.plans.push(plan(
-            day() - Duration::days(offset),
-            vec![(Id::new_v4(), 1.0, 25, true)],
-        ));
-    }
-    assert!(!discipline::calculate(&week, day()).preliminary);
-    week.plans.pop();
-    assert!(discipline::calculate(&week, day()).preliminary);
-
-    let mut rest = setup();
-    rest.plans.push(DailyPlan {
-        day: day() - Duration::days(1),
-        created_at: Utc::now(),
-        items: vec![PlanItem {
-            quest_id: Id::new_v4(),
-            weight: 1.0,
-            estimate_minutes: 25,
-            completed: false,
-            excused: false,
-        }],
-        rest: true,
-        reason: "Болезнь".into(),
-    });
-    rest.plans.push(plan(
-        day() - Duration::days(2),
-        vec![(Id::new_v4(), 1.0, 25, true)],
-    ));
-    near(discipline::calculate(&rest, day()).score.unwrap(), 100.0);
-
-    let mut excused = setup();
-    let kept_quest = quest(&excused, QuestKind::Daily);
-    let kept_id = kept_quest.id;
-    let dropped = quest(&excused, QuestKind::Daily);
-    let dropped_id = dropped.id;
-    excused.create_quest(kept_quest).unwrap();
-    excused.create_quest(dropped).unwrap();
-    excused.commit_plan(day(), &[kept_id, dropped_id]).unwrap();
-    excused
-        .excuse(day(), Some(dropped_id), "Перенос".into())
-        .unwrap();
-    excused.complete(completion(kept_id)).unwrap();
-    near(discipline::calculate(&excused, day()).score.unwrap(), 100.0);
-    assert_eq!(excused.character_xp_milli, 10_000);
-    assert!(excused.excuse(day(), None, "  ".into()).is_err());
-    assert!(
-        excused
-            .excuse(
-                day() + Duration::days(1),
-                Some(dropped_id),
-                "Нет плана".into()
-            )
-            .is_err()
-    );
-
-    let mut created = setup();
-    created.excuse(day(), None, "Выходной".into()).unwrap();
-    assert!(created.plans[0].rest);
-    assert_eq!(created.character_xp_milli, 0);
-    assert_eq!(discipline::calculate(&created, day()).score, None);
+fn discipline_counts_only_every_day_quests_without_a_plan() {
+    let mut state = setup();
+    let mut habit = quest(&state, QuestKind::Habit);
+    habit.created_at = day().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    let id = habit.id;
+    state.create_quest(habit).unwrap();
+    let mut other = quest(&state, QuestKind::Habit);
+    other.created_at = day().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    state.create_quest(other).unwrap();
+    assert_eq!(discipline::calculate(&state, day()).score, Some(0.0));
+    state.complete(completion(id)).unwrap();
+    assert_eq!(discipline::calculate(&state, day()).score, Some(50.0));
+    assert_eq!(discipline::calculate(&state, day() + Duration::days(1)).score, Some(25.0));
+    assert_eq!(discipline::calculate(&state, day() + Duration::days(28)).score, Some(0.0));
+    assert_eq!(discipline::calculate(&state, day() - Duration::days(1)).score, None);
+    assert!(discipline::calculate(&state, day()).preliminary);
+    assert!(!discipline::calculate(&state, day() + Duration::days(6)).preliminary);
 }
 
 #[test]
-fn routine_size_and_lookback_have_hard_edges() {
-    assert_eq!(routine_score(4, 4, 0), None);
-    near(routine_score(4, 4, 1).unwrap(), 40.0);
-    near(routine_score(1, 1, 1).unwrap(), 10.0);
-    near(routine_score(8, 8, 1).unwrap(), 40.0);
-    near(routine_score(8, 4, 1).unwrap(), 20.0);
-    near(routine_score(4, 4, 28).unwrap(), 40.0);
-    assert_eq!(routine_score(4, 4, 29), None);
-
-    let mut unopened = GameState::default();
-    unopened
-        .set_routine(vec!["Read".into()], true, day())
-        .unwrap();
-    unopened.routine_versions[0].effective_from = day() - Duration::days(1);
-    assert_eq!(discipline::calculate(&unopened, day()).score, None);
-
-    let mut paused = unopened.clone();
-    paused.routine_versions[0].enabled = false;
-    paused.journal.push(JournalEntry {
-        id: Id::new_v4(),
-        day: day() - Duration::days(1),
-        text: "День открыт".into(),
-    });
-    assert_eq!(discipline::calculate(&paused, day()).score, None);
-
-    let mut journal = unopened.clone();
-    journal.journal.push(JournalEntry {
-        id: Id::new_v4(),
-        day: day() - Duration::days(1),
-        text: "День открыт".into(),
-    });
-    assert_eq!(discipline::calculate(&journal, day()).score, Some(0.0));
-    let mut checkin = unopened;
-    checkin.checkins.push(CheckIn {
-        day: day() - Duration::days(1),
-        energy: 50,
-        fatigue: 20,
-        focus: 70,
-        available_minutes: 90,
-        unwell: false,
-    });
-    assert_eq!(discipline::calculate(&checkin, day()).score, Some(0.0));
-    assert_eq!(checkin.character_xp_milli, 0);
-}
-
-fn routine_score(items: usize, checked: usize, age: i64) -> Option<f64> {
-    let mut state = GameState::default();
-    let titles = (0..items).map(|index| format!("Пункт {index}")).collect();
-    state.set_routine(titles, true, day()).unwrap();
-    let on = day() - Duration::days(age);
-    state.routine_versions[0].effective_from = on;
-    let completed = state
-        .routine_on(on)
-        .unwrap()
-        .items
-        .iter()
-        .take(checked)
-        .map(|item| item.id)
-        .collect();
-    state.routine_days.push(RoutineDay { day: on, completed });
-    discipline::calculate(&state, day()).score
+fn ordinary_plans_do_not_affect_discipline() {
+    let mut state = setup();
+    let q = quest(&state, QuestKind::Daily);
+    let id = q.id;
+    state.create_quest(q).unwrap();
+    state.commit_plan(day(), &[id]).unwrap();
+    state.complete(completion(id)).unwrap();
+    assert_eq!(discipline::calculate(&state, day() + Duration::days(1)).score, None);
 }
 
 #[test]
-fn plans_and_routines_blend_only_after_both_exist() {
-    let mut perfect = setup();
-    perfect.plans.push(plan(
-        day() - Duration::days(1),
-        vec![(Id::new_v4(), 1.0, 25, true)],
-    ));
-    perfect
-        .set_routine(
-            vec!["One".into(), "Two".into(), "Three".into(), "Four".into()],
-            true,
-            day(),
-        )
-        .unwrap();
-    perfect.routine_versions[0].effective_from = day() - Duration::days(1);
-    let ids: Vec<_> = perfect
-        .routine_on(day() - Duration::days(1))
-        .unwrap()
-        .items
-        .iter()
-        .map(|item| item.id)
-        .collect();
-    perfect.routine_days.push(RoutineDay {
-        day: day() - Duration::days(1),
-        completed: ids,
-    });
-    near(discipline::calculate(&perfect, day()).score.unwrap(), 100.0);
-
-    let mut empty = setup();
-    empty.plans.push(plan(
-        day() - Duration::days(2),
-        vec![(Id::new_v4(), 1.0, 25, true)],
-    ));
-    empty
-        .set_routine(
-            vec!["One".into(), "Two".into(), "Three".into(), "Four".into()],
-            true,
-            day(),
-        )
-        .unwrap();
-    empty.routine_versions[0].effective_from = day() - Duration::days(1);
-    empty.journal.push(JournalEntry {
-        id: Id::new_v4(),
-        day: day() - Duration::days(1),
-        text: "Рутина открыта и не отмечена".into(),
-    });
-    near(discipline::calculate(&empty, day()).score.unwrap(), 60.0);
-
-    let mut missed = setup();
-    missed.plans.push(plan(
-        day() - Duration::days(1),
-        vec![(Id::new_v4(), 1.0, 25, false)],
-    ));
-    missed
-        .set_routine(
-            vec!["One".into(), "Two".into(), "Three".into(), "Four".into()],
-            true,
-            day(),
-        )
-        .unwrap();
-    missed.routine_versions[0].effective_from = day() - Duration::days(1);
-    let ids: Vec<_> = missed
-        .routine_on(day() - Duration::days(1))
-        .unwrap()
-        .items
-        .iter()
-        .map(|item| item.id)
-        .collect();
-    missed.routine_days.push(RoutineDay {
-        day: day() - Duration::days(1),
-        completed: ids,
-    });
-    near(discipline::calculate(&missed, day()).score.unwrap(), 40.0);
+fn removing_quests_retains_history_and_detaches_references() {
+    let mut state = setup();
+    let q = quest(&state, QuestKind::Daily);
+    let id = q.id;
+    state.create_quest(q).unwrap();
+    let mut dependent = quest(&state, QuestKind::Daily);
+    dependent.dependencies = vec![id];
+    let kept = dependent.id;
+    state.create_quest(dependent).unwrap();
+    state.commit_plan(day(), &[id]).unwrap();
+    state.complete(completion(id)).unwrap();
+    let xp = state.character_xp_milli;
+    assert!(xp > 0);
+    assert!(state.remove_quests(&[id, Id::new_v4()]).is_err());
+    assert!(state.quests.iter().any(|q| q.id == id));
+    state.remove_quests(&[id]).unwrap();
+    assert_eq!(state.character_xp_milli, xp);
+    assert_eq!(state.skills[0].xp_milli, xp);
+    assert_eq!(state.sessions.len(), 1);
+    assert_eq!(state.plans.len(), 1);
+    assert_eq!(state.quests.len(), 2);
+    assert_eq!(state.quests.iter().find(|q| q.id == id).unwrap().status, Status::Completed);
+    assert!(state.quests.iter().find(|q| q.id == kept).unwrap().dependencies.is_empty());
+    state.validate().unwrap();
 }
 
 #[test]
@@ -1408,126 +1127,36 @@ fn attributes_follow_their_own_domain_and_level_follows_the_strongest() {
 }
 
 #[test]
-fn deleting_a_skill_keeps_the_rest_and_releases_dependents() {
+fn deleting_a_skill_preserves_progress_and_references() {
     let mut state = setup();
     let removed = state.skills[0].id;
-    let dependent_skill = state.skills[1].id;
-    let kept = skill(&state, Domain::Organization);
-    let removed_quest = quest(&state, QuestKind::Daily);
-    let removed_quest_id = removed_quest.id;
+    let dependent = state.skills[1].id;
+    let task = quest(&state, QuestKind::Habit);
+    let id = task.id;
+    state.create_quest(task).unwrap();
     let mut child = quest(&state, QuestKind::Daily);
-    child.skill_id = dependent_skill;
-    child.dependencies = vec![removed_quest_id];
-    child.title = "Зависимый квест".into();
+    child.skill_id = dependent;
+    child.dependencies = vec![id];
     let child_id = child.id;
-    let mut kept_quest = quest(&state, QuestKind::Daily);
-    kept_quest.skill_id = kept;
-    kept_quest.title = "Чужой квест".into();
-    let kept_quest_id = kept_quest.id;
-    state.create_quest(removed_quest).unwrap();
     state.create_quest(child).unwrap();
-    state.create_quest(kept_quest).unwrap();
-    state.complete(completion(removed_quest_id)).unwrap();
-    state.complete(completion(kept_quest_id)).unwrap();
-    assert!(state.complete(completion(child_id)).is_err());
-    let week = GameState::week(day());
-    for skill_id in [removed, kept] {
-        state
-            .set_target(
-                WeeklyTarget {
-                    id: Id::new_v4(),
-                    week,
-                    skill_id,
-                    target: 25.0,
-                    weight: 1.0,
-                    unit: TargetUnit::Minutes,
-                },
-                day(),
-            )
-            .unwrap();
-    }
-    state.plans.push(plan(
-        day(),
-        vec![
-            (removed_quest_id, 1.0, 25, true),
-            (kept_quest_id, 2.0, 25, true),
-        ],
-    ));
-    state.plans.push(plan(
-        day() - Duration::days(1),
-        vec![(removed_quest_id, 1.0, 25, true)],
-    ));
-    state.plans.push(DailyPlan {
-        day: day() - Duration::days(2),
-        created_at: Utc::now(),
-        items: vec![],
-        rest: true,
-        reason: "Отдых".into(),
-    });
-
-    let mut clearing = state.clone();
-    clearing.active = Some(ActiveSession {
-        id: Id::new_v4(),
-        quest_id: removed_quest_id,
-        elapsed_seconds: 5,
-        running: true,
-        strict: false,
-        presence_confirmed: false,
-        focus_confirmed: true,
-        notes: String::new(),
-    });
-    clearing.remove_skill(removed).unwrap();
-    assert!(clearing.active.is_none());
-
+    state.complete(completion(id)).unwrap();
+    let xp = state.character_xp_milli;
+    let sessions = state.sessions.clone();
     state.active = Some(ActiveSession {
-        id: Id::new_v4(),
-        quest_id: kept_quest_id,
-        elapsed_seconds: 5,
-        running: false,
-        strict: false,
-        presence_confirmed: false,
-        focus_confirmed: true,
-        notes: String::new(),
+        id: Id::new_v4(), quest_id: id, elapsed_seconds: 5, running: true,
+        strict: false, presence_confirmed: false, focus_confirmed: true, notes: String::new(),
     });
+    assert!(state.remove_skill(removed).is_err());
+    assert!(!state.skills[0].archived);
+    state.active = None;
     state.remove_skill(removed).unwrap();
-    assert_eq!(state.active.as_ref().unwrap().quest_id, kept_quest_id);
-    assert!(state.skills.iter().all(|skill| skill.id != removed));
-    assert!(
-        state
-            .skills
-            .iter()
-            .all(|skill| !skill.prerequisites.contains(&removed))
-    );
-    assert!(
-        state
-            .quests
-            .iter()
-            .all(|quest| quest.dependencies.is_empty() || quest.id == kept_quest_id)
-    );
-    assert!(
-        state
-            .quests
-            .iter()
-            .any(|quest| quest.id == child_id && quest.dependencies.is_empty())
-    );
-    assert_eq!(state.sessions.len(), 1);
-    assert_eq!(state.character_xp_milli, 10_000);
-    assert_eq!(state.plans.len(), 2);
-    assert_eq!(
-        state
-            .plans
-            .iter()
-            .find(|plan| plan.day == day())
-            .unwrap()
-            .items
-            .len(),
-        1
-    );
-    assert!(state.plans.iter().any(|plan| plan.rest));
-    assert_eq!(state.targets.len(), 1);
-    assert_eq!(state.targets[0].skill_id, kept);
-    state.complete(completion(child_id)).unwrap();
-    assert_eq!(state.character_xp_milli, 20_000);
+    assert!(state.skills[0].archived);
+    assert_eq!(state.quests.iter().find(|q| q.id == id).unwrap().status, Status::Cancelled);
+    assert_eq!(state.quests.iter().find(|q| q.id == child_id).unwrap().dependencies, vec![id]);
+    assert_eq!(state.character_xp_milli, xp);
+    assert_eq!(state.sessions, sessions);
+    assert!(state.create_quest(quest(&state, QuestKind::Daily)).is_err());
+    assert!(state.set_quest_status(id, Status::Planned).is_err());
     state.validate().unwrap();
     assert!(state.remove_skill(removed).is_err());
 }
@@ -1773,9 +1402,10 @@ fn editing_a_skill_keeps_progress_and_rejects_a_cycle() {
 }
 
 #[test]
-fn recurring_habits_keep_daily_accuracy_and_import_order_does_not_change_it() {
+fn recurring_habits_keep_discipline_and_import_order_does_not_change_it() {
     let mut state = setup();
-    let habit = quest(&state, QuestKind::Habit);
+    let mut habit = quest(&state, QuestKind::Habit);
+    habit.created_at = (day() - Duration::days(6)).and_hms_opt(0, 0, 0).unwrap().and_utc();
     let id = habit.id;
     state.create_quest(habit).unwrap();
     for offset in (0..7).rev() {
@@ -1787,12 +1417,10 @@ fn recurring_habits_keep_daily_accuracy_and_import_order_does_not_change_it() {
     }
     state.validate().unwrap();
     let result = discipline::calculate(&state, day());
-    near(result.precision, 1.0);
     near(result.score.unwrap(), 100.0);
     // Backups need not store the ledger in chronological order.
     state.sessions.reverse();
     let result = discipline::calculate(&state, day());
-    near(result.precision, 1.0);
     near(result.score.unwrap(), 100.0);
 }
 
@@ -1835,4 +1463,73 @@ fn extreme_imported_target_dates_do_not_overflow_calendar_arithmetic() {
     state.complete(completion(id)).unwrap();
     target.week = NaiveDate::MAX;
     assert_eq!(balance::actual(&state, &target), 0.0);
+}
+
+#[test]
+fn every_day_discipline_uses_priority_not_difficulty() {
+    let mut state = setup();
+    let mut important = quest(&state, QuestKind::Habit);
+    important.created_at = day().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    important.priority = 3;
+    important.difficulty = 0.5;
+    let id = important.id;
+    state.create_quest(important).unwrap();
+    let mut minor = quest(&state, QuestKind::Habit);
+    minor.created_at = day().and_hms_opt(0, 0, 0).unwrap().and_utc();
+    minor.priority = 1;
+    minor.difficulty = 2.0;
+    state.create_quest(minor).unwrap();
+    assert_eq!(state.complete(completion(id)).unwrap(), 500);
+    near(discipline::calculate(&state, day()).score.unwrap(), 75.0);
+    near(discipline::calculate(&state, day() + Duration::days(1)).score.unwrap(), 37.5);
+}
+
+#[test]
+fn difficulty_scaled_habit_rewards_respect_shared_daily_cap() {
+    let mut state = setup();
+    for (difficulty, expected) in [(0.5, 500), (2.0, 2000), (2.0, 1500), (1.0, 0)] {
+        let mut habit = quest(&state, QuestKind::Habit);
+        habit.difficulty = difficulty;
+        let id = habit.id;
+        state.create_quest(habit).unwrap();
+        assert_eq!(state.complete(completion(id)).unwrap(), expected);
+        assert!(state.sessions.last().unwrap().completed_quest);
+    }
+    assert_eq!(state.character_xp_milli, 4000);
+}
+
+
+#[test]
+fn habit_history_preserves_missed_days_across_pause_resume_and_expiration() {
+    use crate::habit_history::HabitHistory;
+    let mut state = setup();
+    let mut q = quest(&state, QuestKind::Habit);
+    q.created_at = day().and_hms_opt(12, 0, 0).unwrap().and_utc();
+    let id = q.id;
+    q.planned_sessions = 5;
+    q.habit_duration_start = Some(day());
+    let before = state.clone();
+    state.create_quest(q).unwrap();
+    HabitHistory::reconcile(&before, &mut state, day());
+    let before = state.clone();
+    state.complete(completion(id)).unwrap();
+    HabitHistory::reconcile(&before, &mut state, day());
+    let before = state.clone();
+    state.set_quest_status(id, Status::Paused).unwrap();
+    HabitHistory::reconcile(&before, &mut state, day() + Duration::days(1));
+    // The second day was already due; the third day is paused.
+    near(discipline::calculate(&state, day() + Duration::days(2)).score.unwrap(), 50.0);
+    let before = state.clone();
+    state.set_quest_status(id, Status::Planned).unwrap();
+    HabitHistory::reconcile(&before, &mut state, day() + Duration::days(3));
+    // Two more commitments on days 4 and 5, no commitments after the limit.
+    near(discipline::calculate(&state, day() + Duration::days(5)).score.unwrap(), 25.0);
+    let before = state.clone();
+    state.remove_quests(&[id]).unwrap();
+    HabitHistory::reconcile(&before, &mut state, day() + Duration::days(5));
+    near(discipline::calculate(&state, day() + Duration::days(5)).score.unwrap(), 25.0);
+    assert_eq!(discipline::calculate(&state, day() + Duration::days(32)).score, None);
+    assert_eq!(state.sessions.len(), 1);
+    assert_eq!(state.character_xp_milli, 1000);
+    state.validate().unwrap();
 }

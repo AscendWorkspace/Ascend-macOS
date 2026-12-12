@@ -363,6 +363,7 @@ struct ShortcutSettings: View {
     ("Pause / resume", "⌘↩", "playpause"),
     ("Save form", "⌘S", "square.and.arrow.down"), ("Confirm", "↩", "checkmark.circle"),
     ("Close dialog", "Esc", "xmark.circle"),
+    ("Delete selected items", "⌫ / ⌦", "trash"),
   ]
   var body: some View {
     let _ = locale
@@ -446,15 +447,14 @@ struct RulesSettings: View {
         [
           "XP = 10 × minutes / 25 × difficulty × R",
           "XP credits up to 125% of the estimate. R decreases after 180 and 300 minutes of all practice in a day.",
-          "Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. A habit establishes a skill after its planned number of completed days, with a minimum of 7 distinct days.",
+          "Habits earn 1 XP × difficulty, up to 4 XP per day, and that time counts toward R. Unlimited habits count toward mastery after 7 completed days; limited habits after their planned number of completed days.",
           "Linked milestones share a 40 XP bonus. It is paid when every planned session is done, and never exceeds the practice XP earned on that milestone.",
           "A skill can count time only in the listed apps and sites or pause the timer in those places. An empty list lets the timer run anywhere. ASCEND always counts.",
         ])
       rule(
         "Discipline",
-        ["70% commitment completion + 20% consistency + 10% estimate accuracy over 28 days. Finishing within the estimate is accurate; only extra time lowers accuracy.",
-         "Plans can reach 100 on their own. A routine then counts for up to 40 points and plans for 60. Four or more items fill the routine share; one item fills a quarter of it.",
-         "Routine points come from finished days. Today is not judged yet, and a day you never open is skipped rather than failed."])
+        ["Discipline is the priority-weighted percentage of completed Every day quests over the last 28 calendar days, including today.",
+         "Only active Every day quests count as expected repetitions. Completed repetitions of inactive quests still count on the days they were recorded."])
       rule(
         "Balance",
         [

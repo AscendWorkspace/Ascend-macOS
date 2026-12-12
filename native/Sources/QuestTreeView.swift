@@ -30,14 +30,14 @@ struct QuestTreeView: View {
     self.searchSubmission = searchSubmission
     scope = QuestTreeScope(skillID: skill.id, quests: state.quests)
     index = Dictionary(state.quests.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-    fulfilled = state.fulfilledQuestIDs
+    fulfilled = Set(state.quests.filter { $0.displayStatus == "Completed" }.map(\.id))
     unlocked = Set(summary.unlocked_quests)
     practice = QuestPractice.totals(state.sessions)
     layoutKey = "quests|" + SkillTreeLayout.signature(scope.quests)
   }
   var body: some View {
     let _ = locale
-    PageFrame {
+    PageFrame(showsIndicators: false) {
       VStack(spacing: 16) {
         header.padding(.trailing, WorkspaceHeaderLayout.sideInset)
         if scope.members.isEmpty {
@@ -50,9 +50,11 @@ struct QuestTreeView: View {
           .frame(maxHeight: .infinity, alignment: .center)
         } else {
           HStack(alignment: .top, spacing: 0) {
-            graph
+            graph.frame(maxWidth: .infinity, maxHeight: .infinity)
             Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1)
             inspector.frame(width: 280)
+              .frame(maxHeight: .infinity)
+              .background { GraphInspectorBoundary().allowsHitTesting(false) }
           }
         }
       }
@@ -77,11 +79,11 @@ struct QuestTreeView: View {
   private func status(_ quest: Quest) -> QuestTreeStatus {
     if state.active?.quest_id == quest.id { return .active }
     if fulfilled.contains(quest.id) { return .done }
-    if quest.status == "Cancelled" { return .cancelled }
-    if quest.status == "Missed" { return .missed }
+    if quest.displayStatus == "Cancelled" { return .cancelled }
+    if quest.displayStatus == "Missed" { return .missed }
     if !unlocked.contains(quest.id) { return .locked }
-    if quest.status == "Paused" { return .paused }
-    if quest.status == "Active" { return .active }
+    if quest.displayStatus == "Paused" { return .paused }
+    if quest.displayStatus == "Active" { return .active }
     return .available
   }
   private var header: some View {
@@ -156,7 +158,7 @@ struct QuestTreeView: View {
               horizontal: false, vertical: true)
             if current == .locked { Image(systemName: "lock.fill").help("Locked").accessibilityLabel("Locked") }
             PencilButton(label: "Edit quest") { store.sheet = .editQuest(quest.id) }
-              .disabled(store.busy)
+              .disabled(store.busy || state.skills.contains { $0.id == quest.skill_id && $0.isArchived })
           }
           if !quest.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             Text(quest.outcome).font(.system(size: 12)).foregroundStyle(.secondary)
@@ -183,14 +185,14 @@ struct QuestTreeView: View {
             .font(.system(size: 11)).foregroundStyle(.secondary)
           }
           if quest.kind == "Habit" {
-            Text(L("A habit counts toward this skill after %d completed days.", max(7, quest.sessionTarget))).font(.caption).foregroundStyle(.secondary)
+            Text(L("A habit counts toward this skill after %d completed days.", quest.sessionTarget == 0 ? 7 : quest.sessionTarget)).font(.caption).foregroundStyle(.secondary)
           }
           RowDivider()
           requirements(quest)
           if !unlocked.contains(quest.id), !summary.unlocked_skills.contains(quest.skill_id) {
             HintButton(text: "Complete the parent skill requirements first.")
           }
-          if quest.status == "Cancelled" || quest.status == "Missed" {
+          if quest.displayStatus == "Cancelled" || quest.status == "Missed" {
             Button("Return to plan") {
               store.send("status", ["id": quest.id, "status": "Planned"])
             }
@@ -342,7 +344,7 @@ private struct QuestTreeNode: View {
           )
           .font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
         }
-        ProgressTrack(value: status == .done ? 1 : Double(saved) / Double(max(1, quest.sessionTarget)),
+        ProgressTrack(value: status == .done ? 1 : (quest.kind == "Habit" ? 0 : Double(saved) / Double(max(1, quest.sessionTarget))),
                       total: 1, color: status == .available || status == .active ? .white : status.color.opacity(0.8),
                       height: 3, animate: false).accessibilityHidden(true)
       }.padding(14).frame(width: SkillTreeLayout.card.width, height: SkillTreeLayout.card.height)

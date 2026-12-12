@@ -15,6 +15,13 @@ struct ScrollEdgeFade: Equatable {
   }
 }
 
+/// Short forms fit their content; long forms retain a bounded scroll viewport.
+struct WorkspaceDialogSizing {
+  static func height(measured: CGFloat?, limit: CGFloat) -> CGFloat {
+    max(0, min(measured ?? limit, limit))
+  }
+}
+
 /// Count five consecutive profile presses without changing ordinary navigation.
 struct ProfileVersionGesture {
   private var count = 0
@@ -70,5 +77,19 @@ struct WorkspaceOrbPlacement {
     guard let anchor else { return false }
     let intersection = anchor.intersection(viewport)
     return !intersection.isNull && !intersection.isEmpty
+  }
+}
+
+/// Velocity in viewport coordinates, independent of AppKit's flipped axes.
+enum SelectionEdgeScroll {
+  static func clampedY(_ y: CGFloat, height: CGFloat) -> CGFloat {
+    min(max(0, height), max(0, y))
+  }
+  static func delta(pointerY y: CGFloat, height: CGFloat) -> CGFloat {
+    let edge = min(40, height / 3)
+    guard edge > 0 else { return 0 }
+    if y < edge { return -(2 + 16 * min(1, (edge - y) / edge)) }
+    if y > height - edge { return 2 + 16 * min(1, (y - height + edge) / edge) }
+    return 0
   }
 }

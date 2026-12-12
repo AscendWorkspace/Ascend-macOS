@@ -44,18 +44,21 @@ struct WorkspaceScrollView<Content: View>: View {
   init(horizontal: Bool = false) { self.horizontal = horizontal; super.init() }
 
   func attach(to view: NSScrollView) {
+    // SwiftUI may restyle or replace scrollers without replacing the viewport.
+    // Apply the style even when this probe is already attached.
+    applyScrollerStyle(to: view)
     guard scroll !== view || document !== view.documentView else { return }
     detach()
     scroll = view; document = view.documentView
-    view.scrollerStyle = .overlay
-    view.autohidesScrollers = true
-    view.verticalScroller?.controlSize = .mini
-    view.horizontalScroller?.controlSize = .mini
     let clip = view.contentView
     clip.wantsLayer = true
     clip.postsBoundsChangedNotifications = true
     clip.postsFrameChangedNotifications = true
     let center = NotificationCenter.default
+    // Modal transitions and system scroller preference changes need not resize
+    // the document. Reassert only when a property actually changes.
+    center.addObserver(self, selector: #selector(windowUpdated), name: NSWindow.didUpdateNotification, object: nil)
+    center.addObserver(self, selector: #selector(scrollerPreferenceChanged), name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
     center.addObserver(self, selector: #selector(changed), name: NSView.boundsDidChangeNotification, object: clip)
     center.addObserver(self, selector: #selector(changed), name: NSView.frameDidChangeNotification, object: clip)
     if let document {
@@ -63,6 +66,27 @@ struct WorkspaceScrollView<Content: View>: View {
       center.addObserver(self, selector: #selector(changed), name: NSView.frameDidChangeNotification, object: document)
     }
     refresh()
+    scheduleRefresh()
+  }
+
+  private var applyingScrollerStyle = false
+
+  private func applyScrollerStyle(to view: NSScrollView) {
+    guard !applyingScrollerStyle else { return }
+    applyingScrollerStyle = true
+    defer { applyingScrollerStyle = false }
+    if view.scrollerStyle != .overlay { view.scrollerStyle = .overlay }
+    if !view.autohidesScrollers { view.autohidesScrollers = true }
+    if view.verticalScroller?.controlSize != .mini { view.verticalScroller?.controlSize = .mini }
+    if view.horizontalScroller?.controlSize != .mini { view.horizontalScroller?.controlSize = .mini }
+  }
+
+  @objc private func windowUpdated(_ note: Notification) {
+    guard let scroll, let window = scroll.window, note.object as? NSWindow === window else { return }
+    applyScrollerStyle(to: scroll)
+  }
+
+  @objc private func scrollerPreferenceChanged(_ note: Notification) {
     scheduleRefresh()
   }
 
@@ -82,7 +106,9 @@ struct WorkspaceScrollView<Content: View>: View {
   }
 
   func refresh() {
-    guard let scroll, let document = scroll.documentView, let layer = scroll.contentView.layer else { return }
+    guard let scroll else { return }
+    applyScrollerStyle(to: scroll)
+    guard let document = scroll.documentView, let layer = scroll.contentView.layer else { return }
     // Never replace a mask owned by AppKit or another view.
     guard layer.mask == nil || layer.mask === gradient else { return }
     let visible = scroll.documentVisibleRect
@@ -139,14 +165,24 @@ private struct WorkspaceScrollProbe: NSViewRepresentable {
       if window == nil { decoration.detach() } else { bindLater() }
     }
     override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); bindLater() }
+    override func viewWillDraw() {
+      bindNow()
+      super.viewWillDraw()
+    }
+    private func bindNow() {
+      guard window != nil, let scroll = enclosingScrollView else { return }
+      decoration.attach(to: scroll)
+    }
     func bindLater() {
+      // Configure on attachment, before the first draw, and again after SwiftUI
+      // has finished updating its native view hierarchy.
+      bindNow()
       guard !queued else { return }
       queued = true
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         self.queued = false
-        guard self.window != nil, let scroll = self.enclosingScrollView else { return }
-        self.decoration.attach(to: scroll)
+        self.bindNow()
         self.decoration.scheduleRefresh()
       }
     }

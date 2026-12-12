@@ -5,7 +5,7 @@ import Foundation
 enum AIRequestWire {
   static func body(model: AIModel, oauth: Bool, instructions: String, input: [[String: String]],
                    reasoning: String, tool: AIQuestPermissions?, outputLimit: Int,
-                   routingSchema: Bool = false, explicitCache: Bool = false, sharedPrefixAt: Int? = nil, reasoningSummary: Bool = true) throws -> Data {
+                   explicitCache: Bool = false, sharedPrefixAt: Int? = nil, reasoningSummary: Bool = true) throws -> Data {
     guard aiModelFamily(model) != nil else { throw AIProblem("No Luna or Terra models are available.") }
     var developer: [String: Any] = ["role": "developer", "content": instructions]
     if explicitCache && !oauth {
@@ -28,9 +28,6 @@ enum AIRequestWire {
       body["max_output_tokens"] = outputLimit
       if explicitCache { body["prompt_cache_options"] = ["mode": "explicit", "ttl": "30m"] }
     }
-    #if ASCEND_LEGACY_ROUTING_TESTS
-    if routingSchema && !oauth && tool == nil { body["text"] = ["format": aiRoutingResponseFormat()] }
-    #endif
     var reasoningConfig: [String: String] = [:]
     if model.reasoningLevels.contains(reasoning) { reasoningConfig["effort"] = reasoning }
     if reasoningSummary && !model.reasoningLevels.isEmpty && reasoning != "none" { reasoningConfig["summary"] = "auto" }
@@ -53,7 +50,7 @@ enum AIRequestWire {
     let repeatDescription = "How it repeats: Daily = Until it's done (Пока не закончено), Project = One step (Один шаг), Habit = Every day (Каждый день). This field is independent of the title, steps, time per session, and planned sessions."
     let creation: [String: Any] = ["ref": ["type": "string", "description": "Unique temporary ID starting with new:"],
       "title": ["type": "string"], "outcome": ["type": "string"], "skill_id": ["type": "string"],
-      "minutes": ["type": "integer", "description": "Minutes per single session (Time per session), never total quest minutes"], "planned_sessions": ["type": "integer", "description": "Planned sessions, or Days to establish for Habit"],
+      "minutes": ["type": "integer", "description": "Minutes per single session (Time per session), never total quest minutes"], "planned_sessions": ["type": "integer", "description": "Planned sessions, or calendar duration for Habit (0 = unlimited, 1–365 days)"],
       "priority": ["type": "integer"], "difficulty": ["type": "number"],
       "steps": strings, "dependencies": strings, "kind": ["type": "string", "enum": kinds, "description": repeatDescription],
       "deadline": ["type": ["string", "null"], "description": "YYYY-MM-DD or null"],
@@ -61,7 +58,7 @@ enum AIRequestWire {
       "completed_step_indices": ["type": ["array", "null"], "items": ["type": "integer"], "description": "Zero-based completed step indices; null defaults to none"]]
     let update: [String: Any] = ["id": ["type": "string"], "title": ["type": ["string", "null"]], "outcome": ["type": ["string", "null"]],
       "minutes": ["type": ["integer", "null"], "description": "Minutes per single session (Time per session), null keeps current value"],
-      "planned_sessions": ["type": ["integer", "null"], "description": "Planned sessions, or Days to establish for Habit (7–365); null keeps current value"],
+      "planned_sessions": ["type": ["integer", "null"], "description": "Planned sessions, or calendar duration for Habit (0 = unlimited, 1–365 days); null keeps current value"],
       "priority": ["type": ["integer", "null"], "description": "Low = 1, Normal = 2, High = 3"],
       "difficulty": ["type": ["number", "null"], "description": "Easy = 0.5, Standard = 1, Hard = 1.5, Demanding = 2"],
       "steps": ["type": ["array", "null"], "items": ["type": "string"], "description": "Final ordered checklist. Empty removes all steps; null keeps it"],

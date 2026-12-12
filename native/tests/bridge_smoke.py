@@ -149,9 +149,10 @@ def main():
         assert engine.ok("load")["state"]["character_xp_milli"] == 10000
         removed = reloaded["skills"][0]
         after = engine.ok("delete_skill", id=removed["id"])["state"]
-        assert all(skill["id"] != removed["id"] for skill in after["skills"])
-        assert all(quest["skill_id"] != removed["id"] for quest in after["quests"])
-        assert engine.ok("load")["state"]["character_xp_milli"] == 0
+        assert next(skill for skill in after["skills"] if skill["id"] == removed["id"])["archived"]
+        assert all(quest["status"] in ("Completed", "Cancelled", "Missed") for quest in after["quests"] if quest["skill_id"] == removed["id"])
+        assert engine.ok("load")["state"]["character_xp_milli"] == 10000
+        assert len(after["sessions"]) == 1
         assert not engine.send("delete_skill", id=removed["id"])["ok"]
         engine.close()
     with tempfile.TemporaryDirectory(prefix="ASCEND-bridge-empty-") as directory:

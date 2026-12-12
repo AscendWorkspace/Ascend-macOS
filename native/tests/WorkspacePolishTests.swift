@@ -16,6 +16,10 @@ import CoreGraphics
     precondition(approaching.leading == 3 && approaching.trailing == 4)
     let small = ScrollEdgeFade(length: 20, hiddenBefore: 30, hiddenAfter: 30)
     precondition(small.leading == 5 && small.trailing == 5)
+    precondition(WorkspaceDialogSizing.height(measured: nil, limit: 350) == 350)
+    precondition(WorkspaceDialogSizing.height(measured: 314, limit: 350) == 314)
+    precondition(WorkspaceDialogSizing.height(measured: 620, limit: 350) == 350)
+    precondition(WorkspaceDialogSizing.height(measured: 314, limit: 240) == 240)
     var gesture = ProfileVersionGesture()
     for i in 0..<4 { precondition(!gesture.press(at: Double(i) * 0.25)) }
     precondition(gesture.press(at: 1))
@@ -54,6 +58,14 @@ import CoreGraphics
     precondition(!WorkspaceOrbPlacement.visible(dashboard: true, floatingEnabled: true, anchor: anchor.offsetBy(dx: 0, dy: -500), viewport: viewport))
     precondition(WorkspaceOrbPlacement.visible(dashboard: false, floatingEnabled: true, anchor: nil, viewport: viewport))
     precondition(!WorkspaceOrbPlacement.visible(dashboard: false, floatingEnabled: false, anchor: nil, viewport: viewport))
+    precondition(SelectionEdgeScroll.delta(pointerY: 100, height: 200) == 0)
+    precondition(SelectionEdgeScroll.delta(pointerY: -10, height: 200) == -18)
+    precondition(SelectionEdgeScroll.delta(pointerY: 210, height: 200) == 18)
+    precondition(SelectionEdgeScroll.delta(pointerY: 20, height: 200) == -10)
+    precondition(SelectionEdgeScroll.delta(pointerY: 180, height: 200) == 10)
+    precondition(SelectionEdgeScroll.clampedY(-100, height: 200) == 0)
+    precondition(SelectionEdgeScroll.clampedY(300, height: 200) == 200)
+    precondition(SelectionEdgeScroll.delta(pointerY: 0, height: 0) == 0)
     print("Workspace polish: edge fades, profile gesture, prompt overflow, history navigation and orb placement passed")
   }
 }

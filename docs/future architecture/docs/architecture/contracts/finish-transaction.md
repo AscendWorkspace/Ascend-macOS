@@ -1,0 +1,8 @@
+# Ranked finish transaction — эскиз алгоритма
+
+1. Authenticate, derive user/device, authorize action. Decode bounded body, hash canonical command + path + actor/device + version. Start transaction. Lock room if room-scoped action; lock user guard, session. Read receipt; matching hash returns original, divergent returns conflict. If terminal session return canonical result (never award again); store receipt for new ID where appropriate.
+2. Verify controlling device/version/nonce; resolve active lease, append confirmed interval only if valid. Compute exact intervals from server rows; split UTC day, sum integer seconds (round down per accumulated interval total, not each heartbeat). If threshold unmet, close with zero. For each day lock/create `rank_daily`, take before seconds, `after=min(7200,before+eligible_seconds)`, compute `award=(after*1000/60)-(before*1000/60)`. If delta zero no ledger row, still terminal receipt. If insert unique award fails, abort/reconcile, do not update counter twice.
+3. Insert ledger for nonzero award, update rank_daily, upsert weekly global/room projection with delta and revision, record terminal result, insert outbox/receipt. Commit once. If commit result unknown, retry same key and read receipt. Any error before commit rolls back all.
+4. Correction uses separate moderator transaction, user lock, original award and remaining reversible balance; unique action_id, negative delta, update projection, no refund quota. Reconcile sum ledger vs projection. Legal deletion separate audited flow.
+
+No network calls inside transaction; no user-supplied duration, day, reward or authority. Keep monotonic DB time safeguards. Server receipt is the authoritative acknowledgement, not HTTP timeout.

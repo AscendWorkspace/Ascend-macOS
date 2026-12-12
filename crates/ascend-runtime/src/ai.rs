@@ -163,26 +163,10 @@ impl AiPlan {
         s: &mut GameState,
         expected: BulkDeletion,
     ) -> std::result::Result<Value, EngineError> {
-        use std::collections::HashSet;
         if s.active.is_some() {
             return Err(invalid("Stop the active session before changing its quest"));
         }
-        let protected: HashSet<_> = s
-            .sessions
-            .iter()
-            .map(|session| session.quest_id)
-            .chain(
-                s.plans
-                    .iter()
-                    .flat_map(|plan| plan.items.iter().map(|item| item.quest_id)),
-            )
-            .chain(
-                s.quests
-                    .iter()
-                    .filter(|quest| quest.steps.iter().any(|step| step.done))
-                    .map(|quest| quest.id),
-            )
-            .collect();
+        let protected = s.protected_quest_ids();
         let retained = s
             .quests
             .iter()
@@ -192,34 +176,12 @@ impl AiPlan {
         if s.quests.is_empty() || deleted != expected.deleted || retained != expected.retained {
             return Err(invalid("Quest history changed; request a new plan"));
         }
-        let mut events = Vec::with_capacity(s.quests.len());
-        s.quests.retain_mut(|q| {
-            if protected.contains(&q.id) {
-                if !matches!(
-                    q.status,
-                    Status::Completed | Status::Cancelled | Status::Missed
-                ) {
-                    q.status = Status::Cancelled;
-                }
-                q.dependencies.clear();
-                events.push((
-                    "quest_archived",
-                    format!("Quest retained for history: {}", q.title),
-                ));
-                true
-            } else {
-                events.push(("quest_deleted", format!("Quest deleted: {}", q.title)));
-                false
-            }
-        });
-        s.validate()?;
-        for (kind, message) in events {
-            s.event(kind, message);
-        }
+        let ids: Vec<_> = s.quests.iter().map(|q| q.id).collect();
+        s.apply_quest_changes(vec![], vec![], &ids)?;
         Ok(json!({"created":0,"updated":0,"deleted":deleted,"retained":retained,"quest_ids":[]}))
     }
 
-    pub(crate) fn apply(self, s: &mut GameState) -> std::result::Result<Value, EngineError> {
+    pub(crate) fn apply(self, s: &mut GameState, today: NaiveDate, now: DateTime<Utc>) -> std::result::Result<Value, EngineError> {
         let Self {
             creates,
             updates,
@@ -245,33 +207,14 @@ impl AiPlan {
             if !touched.insert(id) || !s.quests.iter().any(|q| q.id == id) {
                 return Err(invalid(&format!("Unknown or duplicate quest ID: {id}")));
             }
-            if s.active.as_ref().is_some_and(|a| a.quest_id == id) {
-                return Err(invalid("Stop the active session before changing its quest"));
-            }
         }
-        let protected: HashSet<_> = s
-            .sessions
-            .iter()
-            .map(|session| session.quest_id)
-            .chain(
-                s.plans
-                    .iter()
-                    .flat_map(|plan| plan.items.iter().map(|item| item.quest_id)),
-            )
-            .chain(
-                s.quests
-                    .iter()
-                    .filter(|quest| quest.steps.iter().any(|step| step.done))
-                    .map(|quest| quest.id),
-            )
-            .collect();
+        let protected = s.protected_quest_ids();
         if deletes.iter().any(|id| protected.contains(id))
             || archives.iter().any(|id| !protected.contains(id))
         {
             return Err(invalid("Quest history changed; request a new plan"));
         }
         let removed: HashSet<_> = deletes.iter().chain(archives.iter()).copied().collect();
-        let archive_set: HashSet<_> = archives.iter().copied().collect();
         let mut refs: HashMap<String, Id> = s
             .quests
             .iter()
@@ -368,55 +311,12 @@ impl AiPlan {
             }
             Ok(())
         }
-        fn check(q: &Quest) -> std::result::Result<(), EngineError> {
-            if !(1..=1440).contains(&q.estimate_minutes)
-                || !(1..=3).contains(&q.priority)
-                || !(0.5..=2.0).contains(&q.difficulty)
-                || !(1..=10000).contains(&q.planned_sessions)
-                || (q.kind == QuestKind::Habit && !(7..=365).contains(&q.planned_sessions))
-            {
-                return Err(invalid(&format!("Invalid quest fields: {}", q.title)));
-            }
-            Ok(())
-        }
-        let session_quests: HashSet<_> =
-            s.sessions.iter().map(|session| session.quest_id).collect();
-        // Partial projects may still change kind through the AI editor. Once a
-        // milestone has paid its bonus, its chain must retain that allocation.
-        let finished_quests: HashSet<_> = s
-            .sessions
-            .iter()
-            .filter(|session| session.completed_quest)
-            .map(|session| session.quest_id)
-            .collect();
-        let quests_by_id: HashMap<_, _> = s.quests.iter().map(|quest| (quest.id, quest)).collect();
-        let mut todo: Vec<_> = s
-            .quests
-            .iter()
-            .filter(|quest| {
-                quest.kind == QuestKind::Project
-                    && quest.bonus_milli > 0
-                    && finished_quests.contains(&quest.id)
-            })
-            .map(|quest| quest.id)
-            .collect();
-        let mut paid_chain = HashSet::new();
-        while let Some(id) = todo.pop() {
-            if paid_chain.insert(id)
-                && let Some(quest) = quests_by_id.get(&id)
-            {
-                todo.extend(quest.dependencies.iter().copied());
-            }
-        }
+        let mut changes = Vec::new();
         for edit in updates {
-            if let Some(status) = edit.status {
-                s.set_quest_status(edit.id, status)?;
-            }
-            let q = s
-                .quests
-                .iter_mut()
-                .find(|q| q.id == edit.id)
-                .ok_or(EngineError::Missing)?;
+            let mut q = s.quests.iter().find(|q| q.id == edit.id)
+                .ok_or(EngineError::Missing)?.clone();
+            // Legacy unlimited habits store a mastery target, not a duration.
+            if q.kind == QuestKind::Habit && !q.habit_duration_limited { q.planned_sessions = 0; }
             if edit.title.is_none()
                 && edit.outcome.is_none()
                 && edit.minutes.is_none()
@@ -435,25 +335,11 @@ impl AiPlan {
                 return Err(invalid("Empty quest edit"));
             }
             let dependencies = edit.dependencies.map(resolve).transpose()?;
-            let kind = edit.kind.unwrap_or(q.kind);
-            let bonus = edit.bonus_milli.unwrap_or(q.bonus_milli);
-            if (session_quests.contains(&q.id) && q.kind == QuestKind::Habit && kind != q.kind)
-                || (paid_chain.contains(&q.id)
-                    && (kind != q.kind
-                        || bonus != q.bonus_milli
-                        || dependencies
-                            .as_ref()
-                            .is_some_and(|deps| deps != &q.dependencies)))
-            {
-                return Err(invalid(
-                    "Keep the kind, bonus and dependencies of awarded quests",
-                ));
-            }
             if let Some(x) = edit.title {
-                q.title = title(x)?;
+                q.title = x;
             }
             if let Some(x) = edit.outcome {
-                q.outcome = outcome(x)?;
+                q.outcome = x;
             }
             if let Some(x) = edit.minutes {
                 q.estimate_minutes = x;
@@ -474,19 +360,19 @@ impl AiPlan {
                 set_completed_steps(&mut q.steps, indices)?;
             }
             if let Some(skill_id) = edit.skill_id {
-                if skill_id != q.skill_id && session_quests.contains(&q.id) {
-                    return Err(invalid(
-                        "Cannot move a quest with recorded sessions to another skill",
-                    ));
-                }
                 q.skill_id = skill_id;
             }
             if let Some(dependencies) = dependencies {
                 q.dependencies = dependencies;
             }
             if let Some(kind) = edit.kind {
+                if kind != q.kind && edit.planned_sessions.is_none() {
+                    if kind == QuestKind::Habit { q.planned_sessions = 0; }
+                    else if q.planned_sessions == 0 { q.planned_sessions = 1; }
+                }
                 q.kind = kind;
             }
+            q.habit_duration_start = Some(today);
             if let Some(bonus) = edit.bonus_milli {
                 q.bonus_milli = bonus;
             }
@@ -502,85 +388,42 @@ impl AiPlan {
                     Some(date)
                 };
             }
-            check(q)?;
+            changes.push((q, edit.status));
         }
-        let mut events = Vec::new();
-        for q in &mut s.quests {
-            if removed.contains(&q.id) {
-                if archive_set.contains(&q.id) {
-                    if !matches!(
-                        q.status,
-                        Status::Completed | Status::Cancelled | Status::Missed
-                    ) {
-                        q.status = Status::Cancelled;
-                    }
-                    q.dependencies.clear();
-                    events.push((
-                        "quest_archived",
-                        format!("Quest retained for history: {}", q.title),
-                    ));
-                } else {
-                    events.push(("quest_deleted", format!("Quest deleted: {}", q.title)));
-                }
-            } else if q.dependencies.iter().any(|id| removed.contains(id)) {
-                return Err(invalid(&format!(
-                    "Update dependencies of remaining quest: {}",
-                    q.title
-                )));
-            }
-        }
-        s.quests
-            .retain(|q| !removed.contains(&q.id) || archive_set.contains(&q.id));
         let mut created_ids = Vec::new();
+        let mut new_quests = Vec::new();
         for draft in creates {
             let mut q = Quest {
                 id: refs[&draft.reference],
-                title: title(draft.title)?,
-                outcome: outcome(draft.outcome)?,
+                title: draft.title,
+                outcome: draft.outcome,
                 skill_id: draft.skill_id,
                 kind: draft.kind.unwrap_or(QuestKind::Daily),
                 priority: draft.priority,
                 estimate_minutes: draft.minutes,
                 planned_sessions: draft.planned_sessions,
+                habit_duration_limited: false,
+                habit_duration_start: Some(today),
                 difficulty: draft.difficulty,
                 bonus_milli: draft.bonus_milli.unwrap_or(0),
                 deadline: draft.deadline,
                 dependencies: resolve(draft.dependencies)?,
                 steps: steps(draft.steps, &[], false)?,
                 status: Status::Planned,
-                created_at: Utc::now(),
+                created_at: now,
             };
             if let Some(indices) = draft.completed_step_indices {
                 set_completed_steps(&mut q.steps, indices)?;
             }
-            check(&q)?;
             created_ids.push(json!({"ref":draft.reference,"id":q.id}));
-            events.push(("quest_created", format!("Quest created: {}", q.title)));
-            s.quests.push(q);
+            new_quests.push(q);
         }
-        // Validates skill membership, cycles, project budgets, historical references and XP.
-        s.validate()?;
-        for (kind, message) in events {
-            s.event(kind, message);
-        }
+        let removals: Vec<_> = deletes.into_iter().chain(archives).collect();
+        s.apply_quest_changes(new_quests, changes, &removals)?;
         Ok(
             json!({"created":counts.0,"updated":counts.1,"deleted":counts.2,"retained":counts.3,"quest_ids":created_ids}),
         )
     }
-}
-
-fn title(value: String) -> std::result::Result<String, EngineError> {
-    if value.trim().is_empty() || value.chars().count() > 200 {
-        return Err(invalid("Invalid quest title"));
-    }
-    Ok(value.trim().to_owned())
-}
-
-fn outcome(value: String) -> std::result::Result<String, EngineError> {
-    if value.chars().count() > 2000 {
-        return Err(invalid("Invalid quest outcome"));
-    }
-    Ok(value.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -602,6 +445,8 @@ mod outline_tests {
                 priority: 2,
                 estimate_minutes: 30,
                 planned_sessions: 1,
+                habit_duration_limited: false,
+                habit_duration_start: None,
                 difficulty: 1.0,
                 bonus_milli: 0,
                 deadline: None,
@@ -629,13 +474,13 @@ mod outline_tests {
         assert!(
             serde_json::from_value::<AiPlan>(stale)
                 .unwrap()
-                .apply(&mut state)
+                .apply(&mut state, Utc::now().date_naive(), Utc::now())
                 .is_err()
         );
         assert_eq!(state.quests.len(), 650);
         let receipt = serde_json::from_value::<AiPlan>(wire)
             .unwrap()
-            .apply(&mut state)
+            .apply(&mut state, Utc::now().date_naive(), Utc::now())
             .unwrap();
         assert_eq!(receipt["deleted"], json!(649));
         assert_eq!(receipt["retained"], json!(1));

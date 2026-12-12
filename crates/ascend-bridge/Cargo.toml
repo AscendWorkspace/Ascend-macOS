@@ -9,10 +9,4 @@ name = "ascend-engine"
 path = "src/main.rs"
 
 [dependencies]
-ascend-core.workspace = true
-ascend-storage.workspace = true
-ascend-planner.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-chrono.workspace = true
-
+ascend-runtime.workspace = true

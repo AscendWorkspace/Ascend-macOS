@@ -1,184 +1,61 @@
 use crate::*;
 use chrono::{Duration, NaiveDate};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 #[derive(Debug, Clone, Default)]
 pub struct Discipline {
     pub score: Option<f64>,
-    pub commitments: f64,
-    pub stability: f64,
-    pub precision: f64,
-    pub observed_days: usize,
     pub preliminary: bool,
-    pub routine: Option<f64>,
 }
 /// Reuses journal indexes when calculating a chart with many historical dates.
-pub struct Calculator<'a> {
-    state: &'a GameState,
-    plans: BTreeMap<NaiveDate, &'a DailyPlan>,
-    work: HashMap<Id, Vec<(NaiveDate, u64)>>,
-    habits: HashSet<Id>,
-    used_days: HashSet<NaiveDate>,
+pub struct Calculator {
+    periods: Vec<crate::habit_history::HabitPeriod>,
+    // day -> (completed weight, completed weight outside a scheduled period)
+    completions: BTreeMap<NaiveDate, (u64, u64)>,
 }
-impl<'a> Calculator<'a> {
-    pub fn new(state: &'a GameState) -> Self {
-        let mut work: HashMap<Id, Vec<(NaiveDate, u64)>> = HashMap::new();
-        for session in &state.sessions {
-            work.entry(session.quest_id)
-                .or_default()
-                .push((session.day, u64::from(session.seconds)));
+impl Calculator {
+    pub fn new(state: &GameState) -> Self {
+        let history = state.habit_history.clone().unwrap_or_else(|| crate::habit_history::HabitHistory::from_legacy(state));
+        let mut by_quest: HashMap<Id, Vec<_>> = HashMap::new();
+        for period in &history.periods {
+            by_quest.entry(period.quest_id).or_default().push(period);
         }
-        for entries in work.values_mut() {
-            entries.sort_unstable_by_key(|entry| entry.0);
-            let mut total = 0_u64;
-            for (_, seconds) in entries {
-                total = total.saturating_add(*seconds);
-                *seconds = total;
-            }
+        let mut completions: BTreeMap<NaiveDate, (u64, u64)> = BTreeMap::new();
+        for c in &history.completions {
+            let scheduled = by_quest.get(&c.quest_id).and_then(|periods| periods.iter().find(|p| p.contains(c.day)));
+            let weight = u64::from(scheduled.map_or(c.priority, |p| p.priority));
+            let entry = completions.entry(c.day).or_default();
+            entry.0 += weight;
+            if scheduled.is_none() { entry.1 += weight; }
         }
         Self {
-            state,
-            plans: state.plans.iter().map(|plan| (plan.day, plan)).collect(),
-            work,
-            habits: state
-                .quests
-                .iter()
-                .filter(|q| q.kind == QuestKind::Habit)
-                .map(|q| q.id)
-                .collect(),
-            used_days: state
-                .routine_days
-                .iter()
-                .map(|r| r.day)
-                .chain(state.sessions.iter().map(|s| s.day))
-                .chain(state.plans.iter().map(|p| p.day))
-                .chain(state.checkins.iter().map(|c| c.day))
-                .chain(state.journal.iter().map(|j| j.day))
-                .collect(),
-        }
-    }
-    fn seconds(&self, quest: Id, day: NaiveDate) -> u64 {
-        let Some(entries) = self.work.get(&quest) else {
-            return 0;
-        };
-        let end = entries.partition_point(|(date, _)| *date <= day);
-        let total = end.checked_sub(1).map_or(0, |index| entries[index].1);
-        // A habit is a new promise every day; past repetitions do not make today's estimate late.
-        if self.habits.contains(&quest) {
-            let start = entries.partition_point(|(date, _)| *date < day);
-            total - start.checked_sub(1).map_or(0, |index| entries[index].1)
-        } else {
-            total
+            periods: history.periods,
+            completions,
         }
     }
     pub fn calculate(&self, today: NaiveDate) -> Discipline {
-        let state = self.state;
-        // Incomplete current-day promises become due tomorrow; completed ones are visible now.
-        let start = today
-            .checked_sub_signed(Duration::days(27))
-            .unwrap_or(NaiveDate::MIN);
-        let plans: Vec<_> = self
-            .plans
-            .range(start..=today)
-            .map(|(_, plan)| *plan)
-            .filter(|p| !p.rest)
-            .collect();
-        let mut weight = 0.0;
-        let mut done = 0.0;
-        let mut days = 0;
-        let mut stable = 0.0;
-        let mut precision = 0.0;
-        let mut estimates = 0;
-        for p in &plans {
-            let due: Vec<_> = p
-                .items
-                .iter()
-                .filter(|i| !i.excused && (p.day < today || i.completed))
-                .collect();
-            if due.is_empty() {
-                continue;
-            }
-            days += 1;
-            let mut all = true;
-            for i in due {
-                weight += i.weight;
-                if i.completed {
-                    done += i.weight;
-                } else {
-                    all = false;
-                }
-                if i.completed {
-                    // All work up to the commitment counts. Finishing inside the estimate is accurate;
-                    // only time beyond it lowers the score.
-                    let actual = self.seconds(i.quest_id, p.day) as f64 / 60.0;
-                    let estimate = i.estimate_minutes as f64;
-                    if actual > 0.0 && estimate > 0.0 {
-                        precision += if actual <= estimate {
-                            1.0
-                        } else {
-                            estimate / actual
-                        };
-                        estimates += 1;
-                    }
-                }
-            }
-            if all {
-                stable += 1.0;
-            }
+        let start = today.checked_sub_signed(Duration::days(27)).unwrap_or(NaiveDate::MIN);
+        // Every day commitments use the same priority weight as plan items.
+        // Ordinary daily plans cannot add to the score.
+        let mut expected = 0_u64;
+        let mut completed = 0_u64;
+        let mut observed = [false; 28];
+        for period in &self.periods {
+            let from = period.start.max(start);
+            let to = period.end.unwrap_or(today).min(today);
+            if from > to { continue; }
+            expected += u64::from(period.priority) * ((to - from).num_days() as u64 + 1);
+            observed[(from - start).num_days() as usize..=(to - start).num_days() as usize].fill(true);
         }
-        let c = if weight > 0.0 { done / weight } else { 0.0 };
-        let s = if days > 0 { stable / days as f64 } else { 0.0 };
-        let p = if estimates > 0 {
-            precision / estimates as f64
-        } else {
-            0.0
-        };
-        // Without timed sessions the accuracy term is omitted, so a kept promise can still reach 100.
-        let plan_score = (weight > 0.0).then_some(
-            100.0
-                * if estimates > 0 {
-                    0.7 * c + 0.2 * s + 0.1 * p
-                } else {
-                    (0.7 * c + 0.2 * s) / 0.9
-                },
-        );
-        let mut routine_sum = 0.0;
-        let mut routine_days = 0;
-        let mut observed: std::collections::BTreeSet<_> = plans.iter().map(|p| p.day).collect();
-        // Finished days only. Today is still in progress, matching an open plan.
-        // A day the app was never opened is skipped. Four items fill the routine share;
-        // a single checkbox is a quarter of that share.
-        for offset in 1..=28 {
-            let Some(day) = today.checked_sub_signed(Duration::days(offset)) else {
-                continue;
-            };
-            let Some(version) = state.routine_on(day) else {
-                continue;
-            };
-            if !self.used_days.contains(&day) {
-                continue;
-            }
-            routine_days += 1;
-            let ratio = state.routine_completed(day).len() as f64 / version.items.len() as f64;
-            let size = (version.items.len() as f64 / 4.0).min(1.0);
-            routine_sum += ratio * size;
-            observed.insert(day);
+        for (day, (done, outside)) in self.completions.range(start..=today) {
+            completed += done;
+            expected += outside;
+            observed[(*day - start).num_days() as usize] = true;
         }
-        let routine = (routine_days > 0).then(|| routine_sum / routine_days as f64);
-        // Plans alone can reach 100. A routine contributes at most 40, so skipping plans is not a perfect score.
-        let score = match (plan_score, routine) {
-            (Some(plans), Some(routine)) => Some(0.6 * plans + 40.0 * routine),
-            (Some(plans), None) => Some(plans),
-            (None, Some(routine)) => Some(40.0 * routine),
-            (None, None) => None,
-        };
+        let observed_days = observed.iter().filter(|day| **day).count();
+        let score = (expected > 0).then(|| 100.0 * completed as f64 / expected as f64);
         Discipline {
             score,
-            routine,
-            commitments: c,
-            stability: s,
-            precision: p,
-            observed_days: observed.len(),
-            preliminary: observed.len() < 7,
+            preliminary: observed_days < 7,
         }
     }
 }

@@ -1,10 +1,10 @@
 import AppKit
+import ObjectiveC
 import SwiftUI
 
 struct SidebarIsland: View {
   @EnvironmentObject private var store: Store
   @Environment(\.colorScheme) private var scheme
-  @SceneStorage("mainSidebarWidth") private var savedWidth = 204.0
   @State private var dragStartWidth: CGFloat?
   @State private var resizingWidth: CGFloat?
   @State private var versionGesture = ProfileVersionGesture()
@@ -14,6 +14,9 @@ struct SidebarIsland: View {
   @AppStorage("motionEffects") private var motionPreference = MotionPreference.system
   private var reduceMotion: Bool { !motionPreference.allowsAnimation(systemReduced: systemReducedMotion) }
   let profile: Profile
+  @Binding var savedWidth: Double
+  let windowWidth: CGFloat
+  let isFullScreen: Bool
 
   private let inset = WorkspaceHeaderLayout.sidebarInset
   private var shape: RoundedRectangle {
@@ -31,8 +34,10 @@ struct SidebarIsland: View {
   var body: some View {
     HStack(spacing: 0) {
       VStack(spacing: 0) {
-        Color.clear.frame(height: 32)
-          .background { WindowDragRegion() }
+        if !isFullScreen {
+          Color.clear.frame(height: 32)
+            .background { WindowDragRegion() }
+        }
 
         WorkspaceScrollView {
           VStack(spacing: 3) {
@@ -61,7 +66,7 @@ struct SidebarIsland: View {
 
         account
       }
-      .frame(width: resizingWidth ?? boundedWidth(savedWidth))
+      .frame(width: resizingWidth ?? WorkspaceWindowSizing.boundedSidebarWidth(CGFloat(savedWidth)))
       .clipShape(shape)
       .background(AppChrome.sidebar(scheme: scheme), in: shape)
       .overlay { shape.strokeBorder(AppChrome.cardStroke(scheme: scheme)).allowsHitTesting(false) }
@@ -160,11 +165,11 @@ struct SidebarIsland: View {
       .gesture(
         DragGesture(minimumDistance: 1, coordinateSpace: .global)
           .onChanged { value in
-            if dragStartWidth == nil { dragStartWidth = boundedWidth(savedWidth) }
-            resizingWidth = boundedWidth((dragStartWidth ?? savedWidth) + value.translation.width)
+            if dragStartWidth == nil { dragStartWidth = WorkspaceWindowSizing.boundedSidebarWidth(CGFloat(savedWidth)) }
+            resizingWidth = boundedWidth((dragStartWidth ?? CGFloat(savedWidth)) + value.translation.width)
           }
           .onEnded { value in
-            savedWidth = boundedWidth((dragStartWidth ?? savedWidth) + value.translation.width)
+            savedWidth = Double(boundedWidth((dragStartWidth ?? CGFloat(savedWidth)) + value.translation.width))
             resizingWidth = nil
             dragStartWidth = nil
           }
@@ -172,8 +177,8 @@ struct SidebarIsland: View {
       .accessibilityLabel("Adjust divider")
       .accessibilityAdjustableAction { direction in
         switch direction {
-        case .increment: savedWidth = boundedWidth(savedWidth + 16)
-        case .decrement: savedWidth = boundedWidth(savedWidth - 16)
+        case .increment: savedWidth = Double(boundedWidth(CGFloat(savedWidth) + 16))
+        case .decrement: savedWidth = Double(boundedWidth(CGFloat(savedWidth) - 16))
         @unknown default: break
         }
       }
@@ -186,7 +191,10 @@ struct SidebarIsland: View {
     }
   }
 
-  private func boundedWidth(_ width: CGFloat) -> CGFloat { min(max(width, 180), 250) }
+  private func boundedWidth(_ width: CGFloat) -> CGFloat {
+    min(WorkspaceWindowSizing.boundedSidebarWidth(width),
+        WorkspaceWindowSizing.maximumSidebarWidth(in: windowWidth))
+  }
 }
 
 struct WorkspaceHeader<Content: View>: View {
@@ -203,28 +211,44 @@ struct WorkspaceHeader<Content: View>: View {
   }
 }
 
-struct WorkspaceWindowChrome: ViewModifier {
-  @ViewBuilder func body(content: Content) -> some View {
-    if #available(macOS 26, *) {
-      content
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        .background { UnifiedWindowToolbar().allowsHitTesting(false) }
-    } else {
-      content
-    }
+/// Use AppKit's own window outline, shadow and corner radius, rather than a
+/// rounded mask on the SwiftUI content (which would leave a rectangular window).
+struct MainWindowConfiguration: NSViewRepresentable {
+  let minimumWidth: CGFloat
+  let scheme: ColorScheme
+  @Binding var isFullScreen: Bool
+
+  func makeNSView(context: Context) -> ConfigurationView {
+    let view = ConfigurationView()
+    view.configure(minimumWidth: minimumWidth, background: AppChrome.windowBackground(scheme: scheme),
+                   isFullScreen: $isFullScreen)
+    return view
   }
-}
 
-@available(macOS 26, *)
-private struct UnifiedWindowToolbar: NSViewRepresentable {
-  func makeNSView(context: Context) -> NSView { ChromeView() }
-  func updateNSView(_ nsView: NSView, context: Context) {}
+  func updateNSView(_ view: ConfigurationView, context: Context) {
+    view.configure(minimumWidth: minimumWidth, background: AppChrome.windowBackground(scheme: scheme),
+                   isFullScreen: $isFullScreen)
+  }
 
-  private final class ChromeView: NSView {
+  final class ConfigurationView: NSView, NSToolbarDelegate {
     private let toolbarIdentifier = NSToolbar.Identifier("ASCEND.WindowChrome")
+    private var chromeToolbar: NSToolbar?
+    private var updateScheduled = false
+    private weak var cornerOverrideWindow: NSWindow?
+    private var cornerOverrideActive = false
+    private var cornerOverrideAttempted = false
+    private let windowCornerRadius: Double = 26
+    private let cornerRadiusSetter = NSSelectorFromString("_setCornerRadius:")
+    private var minimumWidth = WorkspaceWindowSizing.minimumWidth(sidebarWidth: WorkspaceWindowSizing.defaultSidebarWidth)
+    private var background = NSColor.windowBackgroundColor
+    private var fullScreenBinding: Binding<Bool>?
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
       if let window {
+        if window !== newWindow {
+          clearCornerOverride(for: window)
+          cornerOverrideAttempted = false
+        }
         NotificationCenter.default.removeObserver(self, name: nil, object: window)
       }
       super.viewWillMove(toWindow: newWindow)
@@ -233,39 +257,188 @@ private struct UnifiedWindowToolbar: NSViewRepresentable {
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
       guard let window else { return }
-      let notifications = NotificationCenter.default
+      let center = NotificationCenter.default
       for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
-        notifications.addObserver(
-          self, selector: #selector(fullScreenDidChange), name: name, object: window)
+        center.addObserver(self, selector: #selector(windowChromeDidChange), name: name, object: window)
       }
+      if #available(macOS 26, *) {
+        center.addObserver(self, selector: #selector(windowChromeDidChange),
+                           name: NSWindow.didUpdateNotification, object: window)
+      }
+      publishFullScreen()
+      applyConfiguration()
+      // SwiftUI can finish configuring the scene after the view is attached.
+      scheduleConfiguration()
+    }
 
-      // An empty unified toolbar lets AppKit inset the real window buttons.
-      DispatchQueue.main.async { [weak self, weak window] in
-        guard let self, let window, self.window === window else { return }
-        if window.toolbar == nil {
-          let toolbar = NSToolbar(identifier: self.toolbarIdentifier)
-          toolbar.allowsUserCustomization = false
-          window.toolbarStyle = .unified
-          window.toolbar = toolbar
-          window.titlebarAppearsTransparent = true
-          window.titlebarSeparatorStyle = .none
-        }
-        self.updateChrome(for: window)
+    private func scheduleConfiguration() {
+      guard !updateScheduled else { return }
+      updateScheduled = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.updateScheduled = false
+        self.applyConfiguration()
       }
     }
 
-    @objc private func fullScreenDidChange(_ notification: Notification) {
-      if let window { updateChrome(for: window) }
+    private func publishFullScreen() {
+      // Do not write SwiftUI state during NSViewRepresentable attachment.
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let window = self.window, let binding = self.fullScreenBinding else { return }
+        let value = window.styleMask.contains(.fullScreen)
+        if binding.wrappedValue != value { binding.wrappedValue = value }
+      }
     }
 
-    private func updateChrome(for window: NSWindow) {
+    @objc private func windowChromeDidChange(_ notification: Notification) {
+      if notification.name == NSWindow.didEnterFullScreenNotification ||
+         notification.name == NSWindow.didExitFullScreenNotification {
+        publishFullScreen()
+      }
+      guard #available(macOS 26, *), let window else { return }
+      if notification.name == NSWindow.didExitFullScreenNotification {
+        cornerOverrideAttempted = false
+        scheduleConfiguration()
+        return
+      }
       let fullScreen = window.styleMask.contains(.fullScreen)
-      // In full screen AppKit can draw the empty toolbar over the workspace header.
-      if let toolbar = window.toolbar, toolbar.identifier == toolbarIdentifier {
-        toolbar.isVisible = !fullScreen
+      if fullScreen {
+        if cornerOverrideActive || (window.toolbar === chromeToolbar && window.toolbar?.isVisible == true) {
+          scheduleConfiguration()
+        }
+      } else if !cornerOverrideAttempted || chromeToolbar == nil || window.toolbar !== chromeToolbar ||
+                  window.toolbarStyle != .unified || window.toolbar?.isVisible != true ||
+                  !window.titlebarAppearsTransparent || window.titleVisibility != .hidden ||
+                  window.titlebarSeparatorStyle != .none {
+        scheduleConfiguration()
       }
+    }
 
+    // AppKit has no public per-window radius setter. On macOS 26, use the
+    // optional native corner-mask override on this window alone, rather than
+    // clipping SwiftUI content or changing system-wide preferences. The
+    // selector can disappear in a future release; retain native chrome then.
+    @available(macOS 26, *)
+    @discardableResult
+    private func setNativeCornerRadius(_ radius: Double, for window: NSWindow) -> Bool {
+      guard window.responds(to: cornerRadiusSetter),
+            let method = class_getInstanceMethod(type(of: window), cornerRadiusSetter),
+            method_getNumberOfArguments(method) == 3 else { return false }
+      // Verify the private method's ABI before calling. On arm64, CGFloat is
+      // encoded as a double. Fall back to the system radius if it changes.
+      var resultType = [CChar](repeating: 0, count: 16)
+      var argumentType = [CChar](repeating: 0, count: 16)
+      resultType.withUnsafeMutableBufferPointer {
+        method_getReturnType(method, $0.baseAddress!, $0.count)
+      }
+      argumentType.withUnsafeMutableBufferPointer {
+        method_getArgumentType(method, 2, $0.baseAddress!, $0.count)
+      }
+      guard resultType[0] == 118, resultType[1] == 0, // v (void)
+            argumentType[0] == 100, argumentType[1] == 0 else { return false } // d (double)
+      typealias Setter = @convention(c) (AnyObject, Selector, Double) -> Void
+      let implementation = method_getImplementation(method)
+      unsafeBitCast(implementation, to: Setter.self)(window, cornerRadiusSetter, radius)
+      window.invalidateShadow()
+      return true
+    }
 
+    private func clearCornerOverride(for window: NSWindow) {
+      guard #available(macOS 26, *), cornerOverrideActive, cornerOverrideWindow === window else { return }
+      cornerOverrideActive = false
+      cornerOverrideWindow = nil
+      // Zero removes the override; AppKit handles fullscreen geometry itself.
+      setNativeCornerRadius(0, for: window)
+    }
+
+    @available(macOS 26, *)
+    private func configureCornerRadius(for window: NSWindow) {
+      if window.styleMask.contains(.fullScreen) {
+        clearCornerOverride(for: window)
+        return
+      }
+      // Apply explicitly even if the cached system radius already reports 26.
+      // Attempt only once per window/chrome transition to avoid update loops
+      // on systems which accept the selector but do not honor the override.
+      guard !cornerOverrideAttempted else { return }
+      cornerOverrideAttempted = true
+      if setNativeCornerRadius(windowCornerRadius, for: window) {
+        cornerOverrideWindow = window
+        cornerOverrideActive = true
+      }
+    }
+
+    // A real, visible unified toolbar selects AppKit's large window-corner
+    // geometry on macOS 26. A flexible space keeps the toolbar visually empty.
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+      [.flexibleSpace]
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+      [.flexibleSpace]
+    }
+
+    @available(macOS 26, *)
+    private func configureToolbar(for window: NSWindow) {
+      if window.styleMask.contains(.fullScreen) {
+        if let toolbar = chromeToolbar, window.toolbar === toolbar, toolbar.isVisible {
+          toolbar.isVisible = false
+        }
+        return
+      }
+      let toolbar: NSToolbar
+      if let existing = chromeToolbar {
+        toolbar = existing
+      } else {
+        toolbar = NSToolbar(identifier: toolbarIdentifier)
+        toolbar.delegate = self
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        chromeToolbar = toolbar
+      }
+      // Do not skip an existing SwiftUI toolbar: it may be hidden or compact.
+      if window.toolbar !== toolbar {
+        window.toolbar = toolbar
+        cornerOverrideAttempted = false
+      }
+      if window.toolbarStyle != .unified {
+        window.toolbarStyle = .unified
+        cornerOverrideAttempted = false
+      }
+      if !toolbar.isVisible {
+        toolbar.isVisible = true
+        cornerOverrideAttempted = false
+      }
+    }
+
+    func configure(minimumWidth: CGFloat, background: NSColor, isFullScreen: Binding<Bool>) {
+      self.minimumWidth = minimumWidth
+      self.background = background
+      self.fullScreenBinding = isFullScreen
+      scheduleConfiguration()
+    }
+
+    private func applyConfiguration() {
+      guard let window else { return }
+      if !window.styleMask.contains(.fullScreen) {
+        let style = window.styleMask.union([.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
+        if window.styleMask != style {
+          window.styleMask = style
+          cornerOverrideAttempted = false
+        }
+      }
+      if #available(macOS 26, *) { configureToolbar(for: window) }
+      if !window.styleMask.contains(.fullScreen) {
+        if window.titleVisibility != .hidden { window.titleVisibility = .hidden }
+        if !window.titlebarAppearsTransparent { window.titlebarAppearsTransparent = true }
+        if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
+      }
+      if !window.isOpaque { window.isOpaque = true }
+      if !window.hasShadow { window.hasShadow = true }
+      if window.backgroundColor != background { window.backgroundColor = background }
+      if #available(macOS 26, *) { configureCornerRadius(for: window) }
+      let minimum = NSSize(width: minimumWidth, height: WorkspaceWindowSizing.minimumHeight)
+      if window.contentMinSize != minimum { window.contentMinSize = minimum }
     }
   }
 }

@@ -41,18 +41,18 @@ fn strict_clock_requires_a_fresh_matching_lease_and_expires() {
     f.0.last = Instant::now() - Duration::from_secs(2);
     f.0.advance().unwrap();
     assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, 0);
-    f.heartbeat(true, unix_millis() - 2000);
+    f.heartbeat(true, SystemClock.unix_millis() - 2000);
     assert!(!f.0.state.active.as_ref().unwrap().presence_confirmed);
-    f.heartbeat(true, unix_millis() + 2000);
+    f.heartbeat(true, SystemClock.unix_millis() + 2000);
     assert!(!f.0.state.active.as_ref().unwrap().presence_confirmed);
     f.0.run(Command::Presence {
         id: Id::new_v4(),
         present: true,
-        observed_at_ms: unix_millis(),
+        observed_at_ms: SystemClock.unix_millis(),
     })
     .unwrap();
     assert!(f.0.presence.is_none());
-    f.heartbeat(true, unix_millis() - 900);
+    f.heartbeat(true, SystemClock.unix_millis() - 900);
     assert!(
         f.0.presence
             .unwrap()
@@ -60,7 +60,7 @@ fn strict_clock_requires_a_fresh_matching_lease_and_expires() {
             .saturating_duration_since(Instant::now())
             <= Duration::from_millis(700)
     );
-    f.heartbeat(true, unix_millis());
+    f.heartbeat(true, SystemClock.unix_millis());
     assert!(f.0.state.active.as_ref().unwrap().presence_confirmed);
     // Intersect elapsed time with a lease that has already expired: exactly 2 seconds.
     let now = Instant::now();
@@ -76,8 +76,8 @@ fn strict_clock_requires_a_fresh_matching_lease_and_expires() {
     // Keep the clock monotonic: rewinding last would replay an already credited lease.
     f.0.advance().unwrap();
     assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, 2);
-    f.heartbeat(true, unix_millis());
-    f.heartbeat(false, unix_millis());
+    f.heartbeat(true, SystemClock.unix_millis());
+    f.heartbeat(false, SystemClock.unix_millis());
     assert!(f.0.presence.is_none());
     assert!(!f.0.state.active.as_ref().unwrap().presence_confirmed);
 }
@@ -85,20 +85,20 @@ fn strict_clock_requires_a_fresh_matching_lease_and_expires() {
 #[test]
 fn pause_sleep_and_restore_do_not_reuse_camera_confirmation() {
     let mut f = Fixture::new(true);
-    f.heartbeat(true, unix_millis());
+    f.heartbeat(true, SystemClock.unix_millis());
     f.0.run(Command::Pause).unwrap();
-    f.heartbeat(true, unix_millis());
+    f.heartbeat(true, SystemClock.unix_millis());
     assert!(!f.0.state.active.as_ref().unwrap().running);
     assert!(f.0.presence.is_none());
     f.0.run(Command::Pause).unwrap();
     assert!(!f.0.state.active.as_ref().unwrap().presence_confirmed);
-    f.heartbeat(true, unix_millis());
+    f.heartbeat(true, SystemClock.unix_millis());
     f.0.last = Instant::now() - Duration::from_secs(10);
     f.0.advance().unwrap();
     assert!(!f.0.state.active.as_ref().unwrap().running);
     assert_eq!(f.0.state.active.as_ref().unwrap().elapsed_seconds, 0);
     f.0.run(Command::Pause).unwrap();
-    f.heartbeat(true, unix_millis());
+    f.heartbeat(true, SystemClock.unix_millis());
     let restored = Engine::open(f.1.clone()).unwrap();
     let active = restored.state.active.as_ref().unwrap();
     assert!(active.strict);
@@ -152,7 +152,7 @@ fn strict_time_is_authoritative_and_discard_awards_nothing() {
 #[test]
 fn normal_and_legacy_sessions_keep_their_existing_behavior() {
     let mut f = Fixture::new(false);
-    f.heartbeat(true, unix_millis());
+    f.heartbeat(true, SystemClock.unix_millis());
     assert!(f.0.presence.is_none());
     f.0.last = Instant::now() - Duration::from_secs(2);
     f.0.advance().unwrap();
@@ -239,7 +239,7 @@ fn strict_presence_and_focus_must_overlap() {
     });
     f.0.focus = Some(FocusLease {
         id: f.id(),
-        observed_at_ms: unix_millis(),
+        observed_at_ms: SystemClock.unix_millis(),
         from: now - Duration::from_secs(2),
         until: now,
         allowed: true,
@@ -264,14 +264,14 @@ fn focus_observations_keep_their_session_age_order_and_original_expiry() {
         host: None,
         site_unavailable: false,
     };
-    let observed = unix_millis();
+    let observed = SystemClock.unix_millis();
     f.0.run(report(Id::new_v4(), observed, true)).unwrap();
     f.0.run(report(session, observed - 3000, true)).unwrap();
     f.0.run(report(session, observed + 3000, true)).unwrap();
     assert!(f.0.focus.is_none());
     assert!(!f.0.state.active.as_ref().unwrap().focus_confirmed);
 
-    let cached = unix_millis() - 1500;
+    let cached = SystemClock.unix_millis() - 1500;
     f.0.run(report(session, cached, false)).unwrap();
     let pending_expiry = f.0.focus.unwrap().until;
     f.0.run(report(session, cached, true)).unwrap();
@@ -282,7 +282,7 @@ fn focus_observations_keep_their_session_age_order_and_original_expiry() {
     f.0.run(report(session, cached, true)).unwrap();
     assert!(f.0.focus.unwrap().until <= lease.until);
 
-    let denied = unix_millis();
+    let denied = SystemClock.unix_millis();
     f.0.run(report(session, denied, false)).unwrap();
     f.0.run(report(session, cached, true)).unwrap();
     assert!(!f.0.focus.unwrap().allowed);
@@ -293,7 +293,7 @@ fn focus_observations_keep_their_session_age_order_and_original_expiry() {
         strict: false,
     })
     .unwrap();
-    f.0.run(report(session, unix_millis(), true)).unwrap();
+    f.0.run(report(session, SystemClock.unix_millis(), true)).unwrap();
     assert!(f.0.focus.is_none());
     assert!(!f.0.state.active.as_ref().unwrap().focus_confirmed);
 }
@@ -488,7 +488,7 @@ fn moving_active_quest_invalidates_the_old_skills_focus_permission() {
 #[test]
 fn compact_tick_publishes_quests_settled_after_an_active_session_ends() {
     let mut f = Fixture::new(false);
-    f.0.state.quests[0].deadline = Some(day() - chrono::Duration::days(1));
+    f.0.state.quests[0].deadline = Some(SystemClock.today() - chrono::Duration::days(1));
     f.0.run(Command::DiscardSession { id: f.id() }).unwrap();
     let response = f.0.run(Command::Tick { compact: true }).unwrap();
     assert!(response.get("state").is_some());
@@ -544,29 +544,4 @@ fn importing_a_session_discards_the_previous_clocks_fraction() {
     let active = f.0.state.active.as_ref().unwrap();
     assert_eq!(active.elapsed_seconds, 42);
     assert!(!active.running);
-}
-#[test]
-fn reopening_does_not_reinterpret_future_routine_history() {
-    let mut f = Fixture::new(false);
-    let today = day();
-    f.0.repo
-        .apply(&mut f.0.state, |s| {
-            s.set_routine(vec!["Old".into()], true, today)?;
-            let id = s.routine_on(today).unwrap().items[0].id;
-            s.set_routine_item(today, today, id, true)?;
-            s.set_routine(vec!["New".into()], true, today + chrono::Duration::days(1))?;
-            Ok(())
-        })
-        .unwrap();
-    let before =
-        serde_json::to_value((&f.0.state.routine_versions, &f.0.state.routine_days)).unwrap();
-    let reopened = Engine::open(f.1.clone()).unwrap();
-    assert_eq!(
-        serde_json::to_value((
-            &reopened.state.routine_versions,
-            &reopened.state.routine_days
-        ))
-        .unwrap(),
-        before
-    );
 }

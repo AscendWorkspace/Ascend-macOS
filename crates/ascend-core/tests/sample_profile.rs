@@ -263,44 +263,6 @@ fn sample(today: NaiveDate) -> GameState {
 
     state.settle_deadlines(today);
 
-    state
-        .set_routine(
-            vec![
-                "Вода".into(),
-                "Зарядка".into(),
-                "Чтение".into(),
-                "Сон".into(),
-                "Разобрать стол".into(),
-                "Час без телефона".into(),
-            ],
-            true,
-            today - Duration::days(20),
-        )
-        .expect("routine");
-    let items: Vec<Id> = state
-        .routine_on(today)
-        .unwrap()
-        .items
-        .iter()
-        .map(|item| item.id)
-        .collect();
-    for ago in 1..=14 {
-        let day = today - Duration::days(ago);
-        let completed: Vec<Id> = items
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !(ago as usize + index).is_multiple_of(3))
-            .map(|(_, id)| *id)
-            .collect();
-        state.routine_days.push(RoutineDay { day, completed });
-    }
-    state.routine_days.sort_by_key(|record| record.day);
-    for id in items.iter().take(2) {
-        state
-            .set_routine_item(today, today, *id, true)
-            .expect("today check");
-    }
-
     for ago in 0..14 {
         let day = today - Duration::days(ago);
         state.checkins.push(CheckIn {
@@ -416,6 +378,8 @@ fn dependent(
             priority,
             estimate_minutes: minutes,
             planned_sessions: sessions,
+            habit_duration_limited: false,
+            habit_duration_start: None,
             difficulty,
             bonus_milli: bonus,
             deadline: None,
@@ -450,6 +414,8 @@ fn steps_quest(state: &mut GameState, skill: Id) -> Id {
             priority: 3,
             estimate_minutes: 45,
             planned_sessions: 12,
+            habit_duration_limited: false,
+            habit_duration_start: None,
             difficulty: 1.5,
             bonus_milli: 20_000,
             deadline: None,

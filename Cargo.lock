@@ -15,12 +15,7 @@ dependencies = [
 name = "ascend-bridge"
 version = "0.10.1"
 dependencies = [
- "ascend-core",
- "ascend-planner",
- "ascend-storage",
- "chrono",
- "serde",
- "serde_json",
+ "ascend-runtime",
 ]
 
 [[package]]
@@ -40,6 +35,18 @@ version = "0.10.1"
 dependencies = [
  "ascend-core",
  "chrono",
+]
+
+[[package]]
+name = "ascend-runtime"
+version = "0.10.1"
+dependencies = [
+ "ascend-core",
+ "ascend-planner",
+ "ascend-storage",
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

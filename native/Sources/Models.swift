@@ -4,6 +4,7 @@ struct GameState: Decodable {
   var settings: Profile
   var character_xp_milli: UInt64
   var skills: [Skill]
+  var activeSkills: [Skill] { skills.filter { !$0.isArchived } }
   var quests: [Quest]
   var sessions: [Session]
   var plans: [DailyPlan]
@@ -12,8 +13,6 @@ struct GameState: Decodable {
   var journal: [JournalEntry]
   var events: [GameEvent]
   var active: ActiveSession?
-  var routine_versions: [RoutineVersion]?
-  var routine_days: [RoutineDay]?
   var fulfilledQuestIDs: Set<String> {
     var days: [String: Set<String>] = [:]
     for session in sessions where session.completed_quest {
@@ -21,7 +20,7 @@ struct GameState: Decodable {
     }
     return Set(quests.compactMap { quest in
       quest.status == "Completed"
-        || (quest.kind == "Habit" && (days[quest.id]?.count ?? 0) >= max(quest.sessionTarget, 7))
+        || (quest.kind == "Habit" && (days[quest.id]?.count ?? 0) >= (quest.sessionTarget == 0 ? 7 : quest.sessionTarget))
         ? quest.id : nil
     })
   }
@@ -30,7 +29,7 @@ struct GameState: Decodable {
   }
   func questFulfilled(_ quest: Quest) -> Bool {
     if quest.status == "Completed" { return true }
-    return quest.kind == "Habit" && habitDays(quest.id) >= max(quest.sessionTarget, 7)
+    return quest.kind == "Habit" && habitDays(quest.id) >= (quest.sessionTarget == 0 ? 7 : quest.sessionTarget)
   }
   func skillQuestsCompleted(_ id: String) -> Bool {
     quests
@@ -40,7 +39,7 @@ struct GameState: Decodable {
   var closedSkillIDs: Set<String> {
     var candidates = Set(skills.lazy.filter { $0.mastery > 0 }.map(\.id))
     var habits: [Quest] = []
-    for quest in quests where candidates.contains(quest.skill_id) && !quest.closed {
+    for quest in quests where candidates.contains(quest.skill_id) && !["Completed", "Cancelled", "Missed"].contains(quest.status) {
       if quest.kind == "Habit" { habits.append(quest) }
       else { candidates.remove(quest.skill_id) }
     }
@@ -48,10 +47,10 @@ struct GameState: Decodable {
       let fulfilled = fulfilledQuestIDs
       for quest in habits where !fulfilled.contains(quest.id) { candidates.remove(quest.skill_id) }
     }
-    return candidates
+    return candidates.union(skills.filter(\.isArchived).map(\.id))
   }
   func skillClosed(_ skill: Skill) -> Bool {
-    skill.mastery > 0 && skillQuestsCompleted(skill.id)
+    skill.isArchived || (skill.mastery > 0 && skillQuestsCompleted(skill.id))
   }
   func verificationCap(_ id: String) -> Int {
     let open = quests.filter {
@@ -61,7 +60,7 @@ struct GameState: Decodable {
   }
   func canVerifySkill(_ id: String, summary: Summary) -> Bool {
     guard summary.unlocked_skills.contains(id), skillQuestsCompleted(id),
-      let skill = skills.first(where: { $0.id == id })
+      let skill = skills.first(where: { $0.id == id && !$0.isArchived })
     else { return false }
     return skill.mastery < verificationCap(id)
   }
@@ -86,7 +85,7 @@ struct DashboardPractice {
     for session in state.sessions {
       counts[session.quest_id, default: 0] += 1
       if session.day == summary.today {
-        practiced.insert(session.quest_id)
+        if session.completed_quest { practiced.insert(session.quest_id) }
         seconds += session.seconds
         sessions += 1
       }
@@ -150,45 +149,28 @@ enum DashboardTopSizing {
   }
 }
 
-struct RoutineItem: Decodable, Identifiable {
-  var id: String
-  var title: String
-}
-struct RoutineVersion: Decodable {
-  var effective_from: String
-  var enabled: Bool
-  var items: [RoutineItem]
-}
-struct RoutineDay: Decodable {
-  var day: String
-  var completed: [String]
-}
-struct RoutineChecklistItem: Decodable, Identifiable {
-  var id: String
-  var title: String
-  var completed: Bool
-}
-struct DailyRoutine: Decodable {
-  var day: String
-  var items: [RoutineChecklistItem]
-}
-struct RoutineDraftItem: Identifiable {
-  let id = UUID()
-  var title = ""
-}
-enum RoutineDraft {
-  static let maxItems = 12
-  static var blank: [RoutineDraftItem] { (0..<3).map { _ in RoutineDraftItem() } }
-  static func titles(_ rows: [RoutineDraftItem]) -> [String] {
-    rows.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+/// The dashboard needs a full-size timer after subtracting the sidebar and both
+/// workspace margins. Keep the window limit tied to that same layout threshold.
+enum WorkspaceWindowSizing {
+  static let defaultSidebarWidth: CGFloat = 204
+  static let minimumSidebarWidth: CGFloat = 180
+  static let maximumSidebarWidth: CGFloat = 250
+  static let sidebarInset: CGFloat = 8
+  static let sideInset: CGFloat = 12
+  static let minimumHeight: CGFloat = 620
+  static let horizontalInsets = 2 * sidebarInset + 2 * sideInset
+
+  static func boundedSidebarWidth(_ width: CGFloat) -> CGFloat {
+    min(max(width, minimumSidebarWidth), maximumSidebarWidth)
   }
-  static func valid(_ rows: [RoutineDraftItem]) -> Bool {
-    let names = titles(rows)
-    return rows.count <= maxItems && !names.isEmpty && names.count <= maxItems
-      && names.allSatisfy { $0.unicodeScalars.count <= 100 }
-      && Set(names.map { $0.lowercased() }).count == names.count
+  static func minimumWidth(sidebarWidth: CGFloat) -> CGFloat {
+    DashboardTopSizing.minimumTimerWidth + boundedSidebarWidth(sidebarWidth) + horizontalInsets
+  }
+  static func maximumSidebarWidth(in windowWidth: CGFloat) -> CGFloat {
+    boundedSidebarWidth(windowWidth - DashboardTopSizing.minimumTimerWidth - horizontalInsets)
   }
 }
+
 struct Profile: Decodable {
   var name: String
   var avatar: String?
@@ -212,6 +194,8 @@ struct Skill: Decodable, Identifiable, Equatable {
   var mastery: Int
   var evidence: [String]
   var prerequisites: [String]
+  var archived: Bool? = nil
+  var isArchived: Bool { archived == true }
   var focus_list_mode: FocusListMode? = nil
   var allowed_apps: [String]? = nil
   var allowed_sites: [String]? = nil
@@ -262,12 +246,21 @@ struct Quest: Decodable, Identifiable, Equatable {
   var steps: [QuestStep]? = nil
   var questSteps: [QuestStep] { steps ?? [] }
   var status: String
-  var closed: Bool { ["Completed", "Cancelled", "Missed"].contains(status) }
+  var habit_duration_limited: Bool? = nil
+  var daily_status: String? = nil
+  var habit_ended: Bool? = nil
+  var displayStatus: String { daily_status ?? status }
+  var closed: Bool { habit_ended == true || ["Completed", "Cancelled", "Missed"].contains(status) }
+  /// Daily completion is a library filter, not permanent closure.
+  var libraryClosed: Bool { closed || displayStatus == "Completed" }
+  var habitDuration: Int { habit_duration_limited == true ? sessionTarget : 0 }
+  var aiSessionTarget: Int { kind == "Habit" ? habitDuration : sessionTarget }
+  var durationLabel: String { habitDuration == 0 ? "∞" : String(habitDuration) }
   var statusName: String {
     [
       "Planned": "Planned", "Active": "In progress", "Paused": "Paused",
       "Completed": "Completed", "Cancelled": "Cancelled", "Missed": "Missed",
-    ][status].map { L($0) } ?? status
+    ][displayStatus].map { L($0) } ?? displayStatus
   }
   var kindName: String {
     L(QuestRepeatMode(rawValue: kind)?.label ?? kind)
@@ -412,7 +405,6 @@ struct TargetActual: Decodable {
   var actual: Double
 }
 struct Summary: Decodable {
-  var routine_today: DailyRoutine?
   var today: String
   var week: String
   var level: Int

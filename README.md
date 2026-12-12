@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/Ascend · GitHub README showcase.png" width="900" alt="Ascend Today dashboard and personal analytics on macOS">
+  <img src="docs/Ascend · GitHub README showcase.png" width="900" alt="Ascend Today dashboard on macOS">
 </p>
 
 ## About
@@ -45,16 +45,16 @@ Define what you want to learn, break it down into quests, practice consistently,
 | | |
 | :--- | :--- |
 | **Skill progression** | Build personal skill trees, earn XP, level up, and define relationships between skills. |
-| **Quests** | Break goals into actionable tasks and milestones with dependencies. |
-| **Daily routines** | Organize recurring habits and track consistency. |
+| **Quests** | Break goals into actionable tasks and milestones with dependencies that also respond to daily quest completion. |
+| **Every day quests** | Set recurring skill quests for every day, indefinitely or for a fixed number of days; completion resets at local midnight, earns 1 XP × difficulty (up to 4 XP per day across recurring quests), and contributes to priority-weighted discipline over the last 28 days. Past commitments retain their recorded priority and completion; changes to an existing day’s commitment take effect the next day. Shortening a recurring quest never prevents completion of today’s recorded obligation; the new end takes effect at local midnight. Paused quests must be returned to the plan before starting or logging time. |
 | **Focus sessions** | Track deliberate practice with configurable focus rules and optional camera-based presence detection. |
 | **Balance & analytics** | Review practice time, experience, discipline, and development across different periods. |
-| **Journal** | Record reflections and keep a history of your personal development. |
+| **Journal** | Record reflections and keep a history of your personal development, with multi-selection for deleting entries. |
 | **AI assistant** | Get contextual assistance with planning and quest creation. |
 | **Voice input** | Dictate AI prompts using integrated Whisper speech recognition. |
 | **Local-first storage** | Keep your core progress in a local SQLite database with backup, import, and export capabilities. |
 
-Ascend supports English and Russian and uses native SwiftUI and AppKit interfaces.
+Ascend supports English and Russian and uses native SwiftUI and AppKit interfaces. Use Cmd+T to add items where available; select and drag across skills, quests, or journal entries to delete them with confirmation (lists scroll automatically near their edges), or press Esc to cancel selection. Deleting quests with saved progress retains them as closed records, preserving sessions and earned XP. Deleting a skill with history or dependencies archives it and closes its quests without erasing progress or references. Daily quests completed today appear in Closed until the next local day. The AI context separates finite work totals from recurring daily workload. AI quest plans use the same Rust mutation and validation rules as manual edits, with atomic confirmation and history preservation.
 
 ## Installation
 

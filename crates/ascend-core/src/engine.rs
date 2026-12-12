@@ -44,14 +44,16 @@ fn normalize_quest(q: &mut Quest) -> Result<()> {
     q.title = q.title.trim().to_string();
     q.outcome = q.outcome.trim().to_string();
     q.steps = clean_steps(std::mem::take(&mut q.steps))?;
+    if q.dependencies.iter().copied().collect::<HashSet<_>>().len() != q.dependencies.len() {
+        return Err(invalid("Зависимости не должны повторяться"));
+    }
     if q.title.is_empty() {
         return Err(invalid("Укажите название"));
     }
     if q.kind == QuestKind::Habit {
         if q.planned_sessions > 365 {
-            return Err(invalid("Привычка закрепляется от 7 до 365 дней"));
+            return Err(invalid("Привычка: от 1 до 365 дней или без ограничения"));
         }
-        q.planned_sessions = q.planned_sessions.max(7);
     } else if !(1..=10_000).contains(&q.planned_sessions) {
         return Err(invalid("Количество сессий должно быть от 1 до 10000"));
     }
@@ -77,40 +79,70 @@ pub struct Completion {
     pub utc_offset_seconds: i32,
 }
 impl GameState {
-    pub fn create_quest(&mut self, mut q: Quest) -> Result<()> {
-        normalize_quest(&mut q)?;
-        if self.quests.iter().any(|old| old.id == q.id) {
-            return Err(invalid("Квест уже существует"));
-        }
-        self.planning_error(&q)?;
-        self.event(
-            "quest_created",
-            format!(
-                "Создано: {}. Оценка, вес, сложность и бонус зафиксированы.",
-                q.title
-            ),
-        );
-        self.quests.push(q);
-        Ok(())
+    pub fn create_quest(&mut self, q: Quest) -> Result<()> {
+        self.apply_quest_changes(vec![q], vec![], &[])
     }
     pub fn update_quest(&mut self, id: Id, mut next: Quest) -> Result<()> {
-        let index = self
-            .quests
-            .iter()
-            .position(|quest| quest.id == id)
-            .ok_or(EngineError::Missing)?;
         next.id = id;
-        next.status = self.quests[index].status;
-        next.created_at = self.quests[index].created_at;
-        normalize_quest(&mut next)?;
-        if next.skill_id != self.quests[index].skill_id
-            && self.sessions.iter().any(|session| session.quest_id == id)
-        {
-            return Err(invalid(
-                "Навык квеста с сохранёнными сессиями менять нельзя",
-            ));
+        self.apply_quest_changes(vec![], vec![(next, None)], &[])
+    }
+    /// Both the manual editor and the AI plan use this atomic graph mutation.
+    /// Validate the final graph so a batch may refer to later creations and
+    /// redistribute unpaid bonuses without invalid intermediate states.
+    pub fn apply_quest_changes(
+        &mut self,
+        creates: Vec<Quest>,
+        updates: Vec<(Quest, Option<Status>)>,
+        removals: &[Id],
+    ) -> Result<()> {
+        let mut next = self.clone();
+        let mut touched: HashSet<_> = removals.iter().copied().collect();
+        if touched.len() != removals.len() { return Err(invalid("Повторяющиеся квесты")); }
+        let (executed, paid_chain) = if updates.is_empty() {
+            (HashSet::new(), HashSet::new())
+        } else {
+            self.frozen_quest_economics()
+        };
+        for (mut quest, status) in updates {
+            let id = quest.id;
+            if !touched.insert(id) { return Err(invalid("Повторяющиеся квесты")); }
+            let old = self.quests.iter().find(|q| q.id == id).ok_or(EngineError::Missing)?;
+            self.prepare_quest_update(old, &mut quest, &executed, &paid_chain)?;
+            if let Some(status) = status {
+                next.set_quest_status(id, status)?;
+                if quest.deadline == old.deadline {
+                    quest.deadline = next.quests.iter().find(|q| q.id == id).unwrap().deadline;
+                }
+                quest.status = status;
+            }
+            *next.quests.iter_mut().find(|q| q.id == id).ok_or(EngineError::Missing)? = quest;
         }
-        let old = &self.quests[index];
+        for mut q in creates {
+            if !touched.insert(q.id) || next.quests.iter().any(|old| old.id == q.id) {
+                return Err(invalid("Квест уже существует"));
+            }
+            normalize_quest(&mut q)?;
+            next.check_quest_skill(&q)?;
+            q.habit_duration_limited = q.kind == QuestKind::Habit && q.planned_sessions > 0;
+            q.habit_duration_start = if q.habit_duration_limited {
+                Some(q.habit_duration_start.unwrap_or_else(|| Self::habit_start(&q)))
+            } else { None };
+            next.event("quest_created", format!("Создано: {}. Оценка, вес, сложность и бонус зафиксированы.", q.title));
+            next.quests.push(q);
+        }
+        if !removals.is_empty() { next.remove_quests(removals)?; }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+    fn check_quest_skill(&self, q: &Quest) -> Result<()> {
+        if !self.skills.iter().any(|s| s.id == q.skill_id && !s.archived) {
+            return Err(invalid("Навык отсутствует или закрыт"));
+        }
+        Ok(())
+    }
+    /// Compute the frozen reward identities once for an entire edit batch.
+    fn frozen_quest_economics(&self) -> (HashSet<Id>, HashSet<Id>) {
         // Freeze economic identity of executed quests and their ancestors. Text and steps remain editable.
         let mut executed: HashSet<Id> = self.sessions.iter().map(|s| s.quest_id).collect();
         executed.extend(self.active.iter().map(|s| s.quest_id));
@@ -135,6 +167,40 @@ impl GameState {
                 break;
             }
         }
+        (executed, paid_chain)
+    }
+    fn prepare_quest_update(
+        &self,
+        old: &Quest,
+        next: &mut Quest,
+        executed: &HashSet<Id>,
+        paid_chain: &HashSet<Id>,
+    ) -> Result<()> {
+        let id = old.id;
+        self.check_quest_skill(old)?;
+        self.check_quest_skill(next)?;
+        next.status = old.status;
+        next.created_at = old.created_at;
+        normalize_quest(next)?;
+        next.habit_duration_limited = next.kind == QuestKind::Habit && next.planned_sessions > 0;
+        next.habit_duration_start = if next.habit_duration_limited {
+            if old.habit_duration_limited { Some(Self::habit_limit_start(old)) }
+            else { Some(next.habit_duration_start.unwrap_or_else(|| chrono::Local::now().date_naive())) }
+        } else { None };
+        // An unlimited habit retains its existing mastery goal.
+        if next.kind == QuestKind::Habit && old.kind == QuestKind::Habit
+            && !old.habit_duration_limited && next.planned_sessions == 0
+        {
+            next.planned_sessions = old.planned_sessions;
+        }
+        if next.skill_id != old.skill_id
+            && self.sessions.iter().any(|session| session.quest_id == id)
+        {
+            return Err(invalid(
+                "Навык квеста с сохранёнными сессиями менять нельзя",
+            ));
+        }
+
         let changes_reward = old.kind != next.kind || old.bonus_milli != next.bonus_milli;
         if (executed.contains(&id) && changes_reward)
             || (paid_chain.contains(&id)
@@ -144,80 +210,12 @@ impl GameState {
                 "Тип, бонус и зависимости исполненного квеста менять нельзя",
             ));
         }
-        self.planning_error(&next)?;
-        let previous = self.quests[index].clone();
-        self.quests[index] = next;
-        if let Err(error) = self.validate() {
-            self.quests[index] = previous;
-            return Err(error);
-        }
         Ok(())
     }
-    fn planning_error(&self, q: &Quest) -> Result<()> {
-        if q.dependencies.contains(&q.id) {
-            return Err(invalid("Квест не может зависеть от самого себя"));
-        }
-        if !self.skills.iter().any(|s| s.id == q.skill_id)
-            || q.dependencies
-                .iter()
-                .any(|id| !self.quests.iter().any(|parent| parent.id == *id))
-        {
-            return Err(EngineError::Missing);
-        }
-        if (q.kind != QuestKind::Project && q.bonus_milli != 0) || q.bonus_milli > 40000 {
-            return Err(invalid(
-                "Бонус этапа: от 0 до 40 XP; у задач и привычек бонуса нет",
-            ));
-        }
-        if self
-            .skills
-            .iter()
-            .any(|s| s.id == q.skill_id && s.domain == Domain::Recovery)
-            && q.kind != QuestKind::Habit
-        {
-            return Err(invalid(
-                "Восстановление учитывается как поддерживающая привычка с фиксированной наградой",
-            ));
-        }
-        if q.kind == QuestKind::Project && q.bonus_milli > 0 {
-            let project_roots = self.project_root_map(Some(q));
-            let roots = project_roots
-                .get(&q.id)
-                .ok_or_else(|| invalid("Обнаружен цикл зависимостей"))?;
-            if roots.len() > 1 {
-                return Err(invalid(
-                    "Этап с бонусом должен принадлежать одной цепочке проекта",
-                ));
-            }
-            let allocated: u64 = self
-                .quests
-                .iter()
-                .filter(|old| {
-                    old.id != q.id
-                        && old.kind == QuestKind::Project
-                        && project_roots
-                            .get(&old.id)
-                            .is_some_and(|old_roots| !old_roots.is_disjoint(roots))
-                })
-                .map(|old| old.bonus_milli)
-                .sum();
-            if allocated + q.bonus_milli > 40000 {
-                return Err(invalid(
-                    "Общий бонус связанных этапов проекта ограничен 40 XP. Распределите его заранее; практика продолжает приносить XP",
-                ));
-            }
-        }
-        Ok(())
-    }
-    fn project_root_map(&self, replacement: Option<&Quest>) -> HashMap<Id, HashSet<Id>> {
+    fn project_root_map(&self) -> HashMap<Id, HashSet<Id>> {
         // Propagate project roots once in dependency order. Rewalking every ancestor for every
         // milestone made long project chains grow quartically during save and import validation.
-        let nodes: Vec<_> = self
-            .quests
-            .iter()
-            .filter(|q| replacement.is_none_or(|next| next.id != q.id))
-            .chain(replacement)
-            .collect();
+        let nodes = &self.quests;
         let positions: HashMap<_, _> = nodes.iter().enumerate().map(|(i, q)| (q.id, i)).collect();
         let mut pending = vec![0; nodes.len()];
         let mut dependents = vec![Vec::new(); nodes.len()];
@@ -294,12 +292,18 @@ impl GameState {
             .find(|q| q.id == c.quest_id)
             .ok_or(EngineError::Missing)?
             .clone();
+        if q.status == Status::Paused {
+            return Err(invalid("Сначала возобновите квест"));
+        }
         if matches!(q.status, Status::Cancelled | Status::Missed)
-            || q.status == Status::Completed && q.kind != QuestKind::Habit
+            || q.status == Status::Completed
+            || (self.habit_ended_on(&q, c.day) && !self.active.as_ref().is_some_and(|a| a.id == c.id && a.quest_id == q.id))
         {
             return Err(invalid("Квест уже закрыт"));
         }
-        if !self.quest_unlocked(&q) {
+        if !self.quest_unlocked_on(&q, c.day)
+            && !self.active.as_ref().is_some_and(|a| a.id == c.id && a.quest_id == q.id)
+        {
             return Err(EngineError::Locked);
         }
         if q.kind == QuestKind::Habit
@@ -348,7 +352,9 @@ impl GameState {
                 })
                 .map(|s| s.reward_milli)
                 .sum();
-            award.milli = 1000_u64.min(4000_u64.saturating_sub(used));
+            // The habit base reward uses the same difficulty multiplier as practice.
+            let reward = (1000.0 * q.difficulty.clamp(0.5, 2.0)).round() as u64;
+            award.milli = reward.min(4000_u64.saturating_sub(used));
             award.explanation = format!(
                 "Поддерживающее действие: {:.1} XP. Общий предел всех привычек — 4 XP/день, одна отметка привычки в день.",
                 award.milli as f64 / 1000.0
@@ -455,10 +461,11 @@ impl GameState {
                 .iter()
                 .find(|q| q.id == *id)
                 .ok_or(EngineError::Missing)?;
-            if !self.quest_unlocked(q)
+            if !self.quest_unlocked_on(q, day)
+                || self.habit_ended_on(q, day)
                 || matches!(
                     q.status,
-                    Status::Completed | Status::Cancelled | Status::Missed
+                    Status::Completed | Status::Cancelled | Status::Missed | Status::Paused
                 )
                 || self
                     .sessions
@@ -527,6 +534,9 @@ impl GameState {
         {
             return Err(invalid("Сначала завершите активную сессию"));
         }
+        if self.quests.iter().any(|q| q.id == id && self.skills.iter().any(|s| s.id == q.skill_id && s.archived)) {
+            return Err(invalid("Навык закрыт"));
+        }
         {
             let quest = self
                 .quests
@@ -594,52 +604,77 @@ impl GameState {
         self.event("mastery_verified", format!("{title}: {evidence}"));
         Ok(())
     }
-    pub fn remove_skill(&mut self, id: Id) -> Result<()> {
-        let title = self
-            .skills
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.title.clone())
-            .ok_or(EngineError::Missing)?;
-        let quests: HashSet<_> = self
-            .quests
-            .iter()
-            .filter(|q| q.skill_id == id)
-            .map(|q| q.id)
-            .collect();
-        let removed = self
-            .sessions
-            .iter()
-            .filter(|s| s.skill_id == id)
-            .try_fold(0_u64, |total, s| total.checked_add(s.reward_milli))
-            .ok_or_else(|| invalid("Переполнение XP"))?;
-        self.character_xp_milli = self
-            .character_xp_milli
-            .checked_sub(removed)
-            .ok_or_else(|| invalid("XP не соответствует журналу"))?;
-        self.sessions.retain(|s| s.skill_id != id);
-        self.quests.retain(|q| q.skill_id != id);
-        for quest in &mut self.quests {
-            quest.dependencies.retain(|dep| !quests.contains(dep));
-        }
-        for plan in &mut self.plans {
-            plan.items.retain(|item| !quests.contains(&item.quest_id));
-        }
-        self.plans
-            .retain(|plan| plan.rest || !plan.items.is_empty());
-        self.targets.retain(|t| t.skill_id != id);
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|a| quests.contains(&a.quest_id))
+    /// Keep closed records for quests with history (same policy as AI deletion).
+    pub fn protected_quest_ids(&self) -> HashSet<Id> {
+        self.sessions.iter().map(|s| s.quest_id)
+            .chain(self.plans.iter().flat_map(|p| p.items.iter().map(|i| i.quest_id)))
+            .chain(self.quests.iter().filter(|q| q.steps.iter().any(|s| s.done)).map(|q| q.id))
+            .collect()
+    }
+    /// A quest without recorded work or plan references can be physically removed.
+    pub fn remove_quests(&mut self, ids: &[Id]) -> Result<()> {
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        if selected.is_empty() || selected.len() != ids.len()
+            || selected.iter().any(|id| !self.quests.iter().any(|q| q.id == *id))
         {
-            self.active = None;
+            return Err(EngineError::Missing);
         }
-        self.skills.retain(|s| s.id != id);
-        for skill in &mut self.skills {
-            skill.prerequisites.retain(|pre| *pre != id);
+        if self.active.as_ref().is_some_and(|a| selected.contains(&a.quest_id)) {
+            return Err(invalid("Сначала завершите активную сессию"));
         }
-        self.event("skill_deleted", format!("Навык удалён: {title}"));
+        let protected = self.protected_quest_ids();
+        let mut events = Vec::new();
+        self.quests.retain_mut(|q| {
+            if !selected.contains(&q.id) { return true; }
+            if protected.contains(&q.id) {
+                if !matches!(q.status, Status::Completed | Status::Cancelled | Status::Missed) {
+                    q.status = Status::Cancelled;
+                }
+                events.push(("quest_archived", format!("Quest retained for history: {}", q.title)));
+                true
+            } else {
+                events.push(("quest_deleted", format!("Quest deleted: {}", q.title)));
+                false
+            }
+        });
+        for quest in &mut self.quests {
+            quest.dependencies.retain(|id| !selected.contains(id));
+        }
+        for (kind, title) in events { self.event(kind, title); }
+        Ok(())
+    }
+    /// Keep the skill and its records when deletion would discard progress or
+    /// invalidate historical references. Archived skills cannot accept new work.
+    pub fn remove_skill(&mut self, id: Id) -> Result<()> {
+        let skill = self.skills.iter().find(|s| s.id == id && !s.archived)
+            .ok_or(EngineError::Missing)?;
+        let title = skill.title.clone();
+        let quests: HashSet<_> = self.quests.iter().filter(|q| q.skill_id == id)
+            .map(|q| q.id).collect();
+        if self.active.as_ref().is_some_and(|a| quests.contains(&a.quest_id)) {
+            return Err(invalid("Сначала завершите активную сессию"));
+        }
+        let keep = skill.mastery > 0 || skill.xp_milli > 0 || !skill.evidence.is_empty()
+            || self.sessions.iter().any(|s| s.skill_id == id)
+            || self.targets.iter().any(|t| t.skill_id == id)
+            || self.plans.iter().any(|p| p.items.iter().any(|i| quests.contains(&i.quest_id)))
+            || self.quests.iter().any(|q| (quests.contains(&q.id) &&
+                (q.status == Status::Completed || q.steps.iter().any(|s| s.done))) ||
+                (!quests.contains(&q.id) && q.dependencies.iter().any(|d| quests.contains(d))))
+            || self.skills.iter().any(|s| s.prerequisites.contains(&id));
+        if keep {
+            self.skills.iter_mut().find(|s| s.id == id).unwrap().archived = true;
+            for q in self.quests.iter_mut().filter(|q| q.skill_id == id) {
+                if !matches!(q.status, Status::Completed | Status::Cancelled | Status::Missed) {
+                    q.status = Status::Cancelled;
+                }
+            }
+            self.event("skill_archived", format!("Навык закрыт: {title}"));
+        } else {
+            self.quests.retain(|q| q.skill_id != id);
+            self.skills.retain(|s| s.id != id);
+            self.event("skill_deleted", format!("Навык удалён: {title}"));
+        }
         Ok(())
     }
     pub fn set_target(&mut self, target: WeeklyTarget, today: NaiveDate) -> Result<()> {
@@ -654,7 +689,7 @@ impl GameState {
             || !target.weight.is_finite()
             || !(0.0..=10.0).contains(&target.weight)
             || target.weight == 0.0
-            || !self.skills.iter().any(|s| s.id == target.skill_id)
+            || !self.skills.iter().any(|s| s.id == target.skill_id && !s.archived)
         {
             return Err(invalid(
                 "Цель должна быть положительной, а вес — больше 0 и не больше 10",
@@ -708,6 +743,7 @@ impl GameState {
             .iter()
             .position(|skill| skill.id == id)
             .ok_or(EngineError::Missing)?;
+        if self.skills[index].archived { return Err(invalid("Навык закрыт")); }
         let previous = self.skills[index].clone();
         self.skills[index].title = title;
         self.skills[index].domain = domain;
@@ -741,7 +777,9 @@ impl GameState {
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
-        self.validate_routine()?;
+        if self.habit_history.as_ref().is_some_and(|history| !history.valid()) {
+            return Err(invalid("Некорректная история ежедневных квестов"));
+        }
         if self.schema_version != 1 {
             return Err(invalid("Неподдерживаемая версия данных"));
         }
@@ -759,6 +797,10 @@ impl GameState {
         }
         let skills: HashMap<_, _> = self.skills.iter().map(|s| (s.id, s.domain)).collect();
         let quests: HashMap<_, _> = self.quests.iter().map(|q| (q.id, q.skill_id)).collect();
+        let archived: HashSet<_> = self.skills.iter().filter(|s| s.archived).map(|s| s.id).collect();
+        if self.quests.iter().any(|q| archived.contains(&q.skill_id) && !matches!(q.status, Status::Completed | Status::Cancelled | Status::Missed)) {
+            return Err(invalid("Закрытый навык содержит активный квест"));
+        }
         if skills.len() != self.skills.len()
             || quests.len() != self.quests.len()
             || !unique(self.sessions.iter().map(|s| s.id))
@@ -785,7 +827,7 @@ impl GameState {
                     || q.dependencies.iter().any(|i| !quests.contains_key(i))
                     || q.estimate_minutes == 0
                     || q.estimate_minutes > 1440
-                    || !(1..=10_000).contains(&q.planned_sessions)
+                    || (if q.kind == QuestKind::Habit { q.planned_sessions > 365 } else { !(1..=10_000).contains(&q.planned_sessions) })
                     || !q.difficulty.is_finite()
                     || !(0.5..=2.0).contains(&q.difficulty)
                     || !(1..=3).contains(&q.priority)
@@ -846,7 +888,7 @@ impl GameState {
         }
         let mut budgets = HashMap::new();
         let project_roots = if self.quests.iter().any(|q| q.bonus_milli > 0) {
-            self.project_root_map(None)
+            self.project_root_map()
         } else {
             HashMap::new()
         };
@@ -945,6 +987,8 @@ mod project_index_tests {
             priority: 1,
             estimate_minutes: 25,
             planned_sessions: 1,
+            habit_duration_limited: false,
+            habit_duration_start: None,
             difficulty: 1.0,
             bonus_milli: 0,
             deadline: None,
@@ -1008,13 +1052,13 @@ mod project_index_tests {
                 };
                 state.quests.push(node(skill, kind, dependencies));
             }
-            let indexed = state.project_root_map(None);
+            let indexed = state.project_root_map();
             for quest in state.quests.iter().filter(|q| q.kind == QuestKind::Project) {
                 assert_eq!(indexed[&quest.id], original_roots(&state, quest));
             }
             // Source order is not dependency order in imported JSON.
             state.quests.reverse();
-            assert_eq!(state.project_root_map(None), indexed);
+            assert_eq!(state.project_root_map(), indexed);
         }
     }
     #[test]
