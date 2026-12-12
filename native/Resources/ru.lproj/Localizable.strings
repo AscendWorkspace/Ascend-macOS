@@ -3,7 +3,6 @@
 "Today" = "Сегодня";
 "How it repeats" = "Как это повторяется";
 "Nothing to practice yet" = "Пока нечего практиковать";
-"Add something you start with a timer. A check without a timer belongs in the routine." = "Добавьте то, что запускаете по таймеру. Отметка без таймера остаётся в рутине.";
 "Each start counts as one session toward the plan." = "Каждый запуск — одна сессия к плану.";
 "Start it once today. Tomorrow it is ready again." = "Запустите один раз сегодня. Завтра это снова можно сделать.";
 "A larger goal. Bonus XP, if you set any, arrives when every session is done." = "Большая цель. Бонусный опыт, если он задан, приходит когда все сессии сделаны.";
@@ -129,11 +128,9 @@
 "Delete skill" = "Удалить навык";
 "Select skills" = "Выбрать навыки";
 "Delete these skills?" = "Удалить выбранные навыки?";
-"The selected skills and their quests, sessions, and weekly goals will be removed." = "Будут удалены выбранные навыки, их квесты, сессии и недельные цели.";
 "No quests yet" = "Квестов пока нет";
 "Delete this skill?" = "Удалить этот навык?";
 "Delete" = "Удалить";
-"The skill and its quests, sessions, and weekly goals will be removed." = "Будут удалены навык, его квесты, сессии и недельные цели.";
 "Character level" = "Уровень персонажа";
 "Practice today" = "Практика сегодня";
 "Weekly balance" = "Баланс недели";
@@ -485,41 +482,8 @@
 "Waiting for a fresh camera frame." = "Ожидание нового кадра с камеры.";
 "Face detection failed. Restart the camera or end the session." = "Ошибка распознавания лица. Перезапустите камеру или завершите сессию.";
 
-"Daily routine" = "Ежедневная рутина";
 "%d of %d" = "%d из %d";
 "Edit" = "Изменить";
-"All done for today" = "На сегодня всё выполнено";
-"Routine completion · %@%% over 28 days" = "Выполнение рутины · %@%% за 28 дней";
-"Changes tomorrow" = "Изменится завтра";
-"Paused tomorrow" = "Пауза с завтрашнего дня";
-"Small steps, every day" = "Небольшие шаги каждый день";
-"Starts tomorrow" = "Начнётся завтра";
-"Routine paused" = "Рутина на паузе";
-"Create a checklist that contributes to your discipline." = "Составьте список действий, которые будут влиять на дисциплину.";
-"You can update your daily checklist at any time." = "Вы можете изменить список ежедневных действий.";
-"Create routine" = "Создать рутину";
-"Edit daily routine" = "Изменить рутину";
-"Repeat daily" = "Повторять каждый день";
-"Changes take effect tomorrow. Today's checklist and past results stay as they are." = "Изменения вступят в силу завтра. Сегодняшний список и прошлые результаты сохранятся.";
-"Your routine starts today. Each completed item contributes to discipline." = "Рутина начнётся сегодня. Каждый выполненный пункт влияет на дисциплину.";
-"Use unique names, up to 100 characters each." = "Названия должны быть уникальными, до 100 символов.";
-"Routine item %d" = "Пункт рутины %d";
-"Remove routine item" = "Удалить пункт рутины";
-"Remove %@ from the routine?" = "Удалить «%@» из рутины?";
-"This task leaves the routine. Past days keep their own marks." = "Этот пункт исчезнет из рутины. Прошлые дни сохранят свои отметки.";
-"Add item" = "Добавить пункт";
-"New task" = "Новая задача";
-"e.g. Plan the day" = "Например, составить план дня";
-"e.g. Read for 15 minutes" = "Например, читать 00h 15m";
-"e.g. Tidy the desk" = "Например, убрать рабочий стол";
-"Create your daily routine" = "Создайте ежедневную рутину";
-"Choose a few real actions. A routine adds up to 40 discipline points from finished days, and one item counts less than a full list." = "Выберите несколько настоящих действий. Рутина добавляет до 40 очков дисциплины по завершённым дням, и один пункт весит меньше полного списка.";
-"Set up later" = "Настроить позже";
-"Plans can reach 100 on their own. A routine then counts for up to 40 points and plans for 60. Four or more items fill the routine share; one item fills a quarter of it." = "Планы сами по себе могут дать 100. С рутиной она даёт до 40 очков, а планы — 60. Четыре пункта и больше заполняют долю рутины, один пункт — четверть этой доли.";
-"Routine points come from finished days. Today is not judged yet, and a day you never open is skipped rather than failed." = "Очки рутины берутся из завершённых дней. Сегодня ещё не оценивается, а день, когда приложение не открывали, пропускается, а не считается провалом.";
-"Accept a daily plan or create a routine to start building your discipline history." = "Примите план дня или создайте рутину, чтобы начать историю дисциплины.";
-
-"Routine updated" = "Рутина изменена";
 "Days to establish" = "Дней до закрепления";
 "Hard" = "Тяжело";
 "Paid when every planned session is done, and never more than the practice XP earned on this milestone." = "Начисляется после всех запланированных сессий и не превышает опыт практики по этому этапу.";
@@ -925,3 +889,33 @@
 "Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. A habit establishes a skill after its planned number of completed days, with a minimum of 7 distinct days." = "Привычки дают 1 XP, не более 4 XP в день; время учитывается в R. Для освоения навыка привычка требует запланированного числа завершённых дней, но не менее 7 разных дней.";
 
 "Enable ChatGPT plan usage" = "Разрешить использование плана ChatGPT";
+
+"Select quests" = "Выбрать квесты";
+"Select entries" = "Выбрать записи";
+"Delete entries" = "Удалить записи";
+"Delete selected quests?" = "Удалить выбранные квесты?";
+"Quests without history will be deleted. Quests with saved progress will be moved to closed quests; sessions and earned XP are preserved." = "Квесты без истории будут удалены. Квесты с сохранённым прогрессом перейдут в закрытые; сессии и заработанный опыт сохранятся.";
+"Delete selected entries?" = "Удалить выбранные записи?";
+"The selected journal entries will be permanently removed." = "Выбранные записи журнала будут удалены безвозвратно.";
+"Step %d of 2" = "Шаг %d из 2";
+"Only active Every day quests count as expected repetitions. Completed repetitions of inactive quests still count on the days they were recorded." = "Ожидаемые повторения учитываются только для активных квестов «Каждый день». Выполненные повторения неактивных квестов учитываются за дни выполнения.";
+"Complete Every day quests to start building your discipline history." = "Выполняйте квесты «Каждый день», чтобы начать формировать историю дисциплины.";
+"Quest deleted" = "Квест удалён";
+"Selected: %d" = "Выбрано: %d";
+
+"Limit duration" = "Ограничить длительность";
+"Duration in days" = "Длительность в днях";
+"Unlimited" = "Бессрочно";
+"A daily quest unlocks its dependents as soon as it is completed today. Tomorrow it must be completed again." = "Ежедневный квест разблокирует зависимые квесты сразу после выполнения сегодня. Завтра его необходимо выполнить снова.";
+"Habits earn 1 XP, up to 4 XP per day, and that time counts toward R. Unlimited habits count toward mastery after 7 completed days; limited habits after their planned number of completed days." = "Привычки дают 1 XP, не более 4 XP в день; время учитывается в R. Бессрочные привычки засчитываются в освоение навыка после 7 выполненных дней, ограниченные — после запланированного числа выполненных дней.";
+
+"Habits earn 1 XP × difficulty, up to 4 XP per day, and that time counts toward R. Unlimited habits count toward mastery after 7 completed days; limited habits after their planned number of completed days." = "Привычки дают 1 XP × сложность, не более 4 XP в день; время учитывается в R. Бессрочные привычки засчитываются в освоение навыка после 7 выполненных дней, ограниченные — после запланированного числа выполненных дней.";
+"Discipline is the priority-weighted percentage of completed Every day quests over the last 28 calendar days, including today." = "Дисциплина — доля выполненных ежедневных квестов с учётом их приоритета за последние 28 календарных дней, включая сегодня.";
+"Delete selected items" = "Удалить выбранные элементы";
+
+"Skills with history or dependencies will be closed. Sessions, goals and earned XP are preserved." = "Навыки с историей или зависимостями будут закрыты. Сессии, цели и полученный опыт сохранятся.";
+"Recurring load: %lld min/day (%d daily quests)." = "Ежедневная нагрузка: %lld мин/день (%d ежедневных квестов).";
+"%d unlimited daily quests (%lld min/day); no finite total for them." = "%d бессрочных ежедневных квестов (%lld мин/день); конечная длительность не задана.";
+"%@: %d min/day, unlimited duration." = "%@: %d мин/день, бессрочно.";
+"%d daily quests: %d min/day each, unlimited duration." = "%d ежедневных квестов: по %d мин/день, бессрочно.";
+"Cannot create or edit quests on an archived skill." = "Нельзя создавать или изменять квесты закрытого навыка.";

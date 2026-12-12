@@ -65,7 +65,11 @@ private final class WeakReference<T: AnyObject> {
       require(!store.busy, "Session command timed out")
     }
     try await waitForReply()
-    store.send("preview_import", ["path": root.appendingPathComponent("fixtures/sample-profile.json").path])
+    guard let engineDirectory = ProcessInfo.processInfo.environment["ASCEND_ENGINE_DIR"] else {
+      fail("ASCEND_ENGINE_DIR is required for integration tests")
+    }
+    let fixture = URL(fileURLWithPath: engineDirectory).appendingPathComponent("fixtures/sample-profile.json")
+    store.send("preview_import", ["path": fixture.path])
     try await waitForReply()
     store.send("confirm_import")
     try await waitForReply()

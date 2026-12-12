@@ -3,23 +3,24 @@ import Foundation
 @main struct SessionGoalsTests {
   static func main() throws {
     SessionMotionTests.run()
-    precondition(OrbTips.all.count == 100)
-    precondition(OrbTips.normalized(-1) == 99)
-    precondition(OrbTips.normalized(100) == 0)
-    precondition(OrbTips.normalized(137) == 37)
+    precondition(OrbTips.all.count == 91)
+    let tipCount = OrbTips.all.count
+    precondition(OrbTips.normalized(-1) == tipCount - 1)
+    precondition(OrbTips.normalized(tipCount) == 0)
+    precondition(OrbTips.normalized(tipCount + 37) == 37)
     for language in AppLanguage.allCases {
       let titles = OrbTips.all.map { $0.title(in: language) }
       let bodies = OrbTips.all.map { $0.body(in: language) }
-      precondition(Set(titles).count == 100 && Set(bodies).count == 100)
+      precondition(Set(titles).count == tipCount && Set(bodies).count == tipCount)
       precondition(titles.allSatisfy { !$0.isEmpty } && bodies.allSatisfy { !$0.isEmpty })
     }
     for index in 0..<OrbTips.all.count {
       let next = OrbTips.step(from: index, forward: true)
       let previous = OrbTips.step(from: index, forward: false)
-      precondition(next == (index + 1) % 100 && previous == (index + 99) % 100)
+      precondition(next == (index + 1) % tipCount && previous == (index + tipCount - 1) % tipCount)
       precondition(OrbTips.step(from: next, forward: false) == index)
     }
-    print("Orb tips OK: 100 unique bilingual tips, circular navigation")
+    print("Orb tips OK: unique bilingual tips, circular navigation")
     try dashboardTests()
     try hourlyPracticeTests()
     precondition(clock(0) == "00h 00m")
@@ -109,7 +110,7 @@ import Foundation
         quest("done", kind: "Habit", priority: 9), quest("paused", kind: "Habit", status: "Paused"),
         quest("closed", status: "Completed"), quest("locked", priority: 10), quest("low", priority: 1)],
       sessions: [Session(id: "s", quest_id: "done", skill_id: "skill", day: summary.today,
-        seconds: 60, reward_milli: 0, explanation: "", result: "", completed_quest: false)],
+        seconds: 60, reward_milli: 0, explanation: "", result: "", completed_quest: true)],
       plans: [], targets: [], checkins: [], journal: [], events: [], active: nil)
     func practice() -> DashboardPractice { DashboardPractice(state: state, summary: summary) }
     precondition(practice().ordered.map(\.id) == ["done", "daily", "habit", "low"])
@@ -129,6 +130,16 @@ import Foundation
     precondition(DashboardTopSizing.orbDiameter(compact: false) == 270)
     precondition(DashboardTopSizing.orbLayoutHeight(compact: true) == 174)
     precondition(DashboardTopSizing.orbLayoutHeight(compact: false) == 226)
+    precondition(WorkspaceWindowSizing.minimumWidth(sidebarWidth: 204) == 944)
+    precondition(WorkspaceWindowSizing.minimumWidth(sidebarWidth: 180) == 920)
+    precondition(WorkspaceWindowSizing.minimumWidth(sidebarWidth: 250) == 990)
+    for sidebar: CGFloat in [180, 204, 250] {
+      let minimum = WorkspaceWindowSizing.minimumWidth(sidebarWidth: sidebar)
+      let content = minimum - sidebar - WorkspaceWindowSizing.horizontalInsets
+      precondition(!DashboardTopSizing.usesCompactTimer(content))
+      precondition(DashboardTopSizing.usesCompactTimer(content - 1))
+      precondition(WorkspaceWindowSizing.maximumSidebarWidth(in: minimum) == sidebar)
+    }
     precondition(!DashboardTopSizing.isWide(959) && DashboardTopSizing.isWide(960))
     precondition(DashboardTopSizing.usesCompactTimer(699) && !DashboardTopSizing.usesCompactTimer(700))
     precondition(!DashboardTopSizing.usesCompactTimer(959) && !DashboardTopSizing.usesCompactTimer(960))

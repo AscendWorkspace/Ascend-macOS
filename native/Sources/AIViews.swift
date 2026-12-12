@@ -885,7 +885,7 @@ struct AIDetailQuestButton: View {
             Text("ASCEND AI").font(.headline)
             Spacer()
             Button("Close") { showingChat = false }.pointingHandCursor()
-          }.padding(.horizontal, 22).padding(.top, 16)
+          }.padding(.horizontal, 22).padding(.top, 22)
           AIPromptPanel(visible: true, onSettings: {
             showingChat = false
             store.openSettings()

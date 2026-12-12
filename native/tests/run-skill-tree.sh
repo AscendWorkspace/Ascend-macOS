@@ -2,6 +2,8 @@
 set -eu
 ASCEND_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ASCEND_ROOT"
+ASCEND_ENGINE_DIR=$("$ASCEND_ROOT/scripts/engine-path.sh")
+export ASCEND_ENGINE_DIR
 . "$ASCEND_ROOT/scripts/swift-cache.sh"
 mkdir -p target/native-tests
 xcrun swiftc -O -warnings-as-errors -swift-version 5 -parse-as-library \
@@ -11,4 +13,4 @@ xcrun swiftc -O -warnings-as-errors -swift-version 5 -parse-as-library \
   -o target/native-tests/SkillTreeLayoutTests
 target/native-tests/SkillTreeLayoutTests
 
-python3 native/tests/skill_tree_bridge.py
+ASCEND_ENGINE_BIN="$ASCEND_ROOT/target/release/ascend-engine" python3 "$ASCEND_ENGINE_DIR/tests/ipc/skill_tree_bridge.py"

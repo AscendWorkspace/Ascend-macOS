@@ -527,7 +527,7 @@ struct AIQuestDraft: Codable, Equatable {
   let steps: [String]
   func valid(skillIDs: Set<String>) -> Bool {
     !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && title.unicodeScalars.count <= 200 && outcome.unicodeScalars.count <= 2000 &&
-      skillIDs.contains(skill_id) && (1...1440).contains(minutes) && (1...10000).contains(planned_sessions) &&
+      skillIDs.contains(skill_id) && (1...1440).contains(minutes) && (0...10000).contains(planned_sessions) &&
       (1...3).contains(priority) && (0.5...2).contains(difficulty) && steps.count <= 24 &&
       steps.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.unicodeScalars.count <= 120 }
   }
@@ -545,7 +545,7 @@ struct AIQuestEdit: Codable, Equatable {
       (title.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.unicodeScalars.count <= 200 } ?? true) &&
       (outcome.map { $0.unicodeScalars.count <= 2000 } ?? true) &&
       (minutes.map { (1...1440).contains($0) } ?? true) &&
-      (planned_sessions.map { (1...10000).contains($0) } ?? true) &&
+      (planned_sessions.map { (0...10000).contains($0) } ?? true) &&
       (priority.map { (1...3).contains($0) } ?? true) &&
       (difficulty.map { (0.5...2).contains($0) } ?? true)
   }
@@ -646,8 +646,9 @@ struct AIQuestBatchEdit: Codable, Equatable, Sendable {
   func withRequiredRepeatFields(for quest: Quest) -> Self {
     guard let kind, kind != quest.kind else { return self }
     var edit = self
-    if kind == QuestRepeatMode.everyDay.rawValue, planned_sessions == nil, !(7...365).contains(quest.sessionTarget) {
-      edit.planned_sessions = min(365, max(7, quest.sessionTarget))
+    if planned_sessions == nil {
+      if kind == QuestRepeatMode.everyDay.rawValue { edit.planned_sessions = 0 }
+      else if quest.aiSessionTarget == 0 { edit.planned_sessions = 1 }
     }
     if kind != QuestRepeatMode.oneStep.rawValue, bonus_milli == nil, quest.bonus_milli > 0 {
       edit.bonus_milli = 0
@@ -738,17 +739,15 @@ struct AIQuestBatch: Codable, Equatable, Sendable {
       return result
     }, deletes: deletes)
   }
-  func validate(skillIDs: Set<String>, graph: [String: [String]], activeID: String?, protectedIDs: Set<String>, habitIDs: Set<String> = [], recoverySkills: Set<String> = [],
-                recoveryQuestIDs: Set<String> = [],
-                completedSteps: [String: [String]] = [:], previousSessions: [String: Int] = [:],
-                currentSkills: [String: String] = [:], sessionQuestIDs: Set<String> = [], currentStatuses: [String: String] = [:],
-                currentStepCounts: [String: Int] = [:], currentKinds: [String: String] = [:], currentBonuses: [String: Int] = [:]) throws -> Set<String> {
+  // Preflight model output for the preview. Gameplay rules are enforced by the
+  // shared Rust engine (both on validate_ai_quest_plan and on commit).
+  func validate(skillIDs: Set<String>, graph: [String: [String]], activeID: String?, protectedIDs: Set<String>, currentStepCounts: [String: Int] = [:]) throws -> Set<String> {
     guard (1...500).contains(creates.count + updates.count + deletes.count) else { throw AIProblem("Quest plan must contain 1–500 operations.") }
     let touched = updates.map(\.id) + deletes
     guard Set(touched).count == touched.count else { throw AIProblem("Duplicate update or deletion IDs.") }
     for id in touched {
       guard graph[id] != nil else { throw AIProblem("Unknown quest ID in the plan.") }
-      guard id != activeID else { throw AIProblem("Stop the active session before changing its quest.") }
+      guard id != activeID || !deletes.contains(id) else { throw AIProblem("Stop the active session before changing its quest.") }
     }
     let aliases = creates.map(\.ref)
     guard Set(aliases).count == aliases.count else { throw AIProblem("Duplicate new quest reference.") }
@@ -756,35 +755,16 @@ struct AIQuestBatch: Codable, Equatable, Sendable {
       guard q.ref.range(of: #"^new:[A-Za-z0-9][A-Za-z0-9_-]{0,75}$"#, options: .regularExpression) != nil, graph[q.ref] == nil else { throw AIProblem("Invalid new quest reference.") }
       guard q.draft.valid(skillIDs: skillIDs), aiValidQuestKind(q.kind), aiValidDeadline(q.deadline, allowClear: false),
             q.dependencies.count <= 500,
-            (0...40000).contains(q.bonus_milli ?? 0), (q.bonus_milli ?? 0) == 0 || q.kind == "Project",
-            aiValidStepIndices(q.completed_step_indices, count: q.steps.count),
-            q.kind == "Habit" ? (7...365).contains(q.planned_sessions) : !recoverySkills.contains(q.skill_id) else {
+            aiValidStepIndices(q.completed_step_indices, count: q.steps.count) else {
         throw AIProblem("Invalid quest fields or skill.")
       }
     }
     for q in updates {
-      let wasHabit = habitIDs.contains(q.id)
-      let isHabit = q.kind.map { $0 == "Habit" } ?? wasHabit
-      let finalSkill = q.skill_id ?? currentSkills[q.id]
-      let finalKind = q.kind ?? currentKinds[q.id]
-      let finalBonus = q.bonus_milli ?? currentBonuses[q.id] ?? 0
       guard q.valid(), aiValidQuestKind(q.kind), aiValidDeadline(q.deadline, allowClear: true),
             (q.dependencies?.count ?? 0) <= 500,
-            q.skill_id.map({ skillIDs.contains($0) && (!sessionQuestIDs.contains(q.id) || $0 == currentSkills[q.id]) }) ?? true,
-            q.status == nil || currentStatuses[q.id] != "Completed",
-            finalBonus == 0 || finalKind == "Project" || finalKind == nil,
             aiValidStepIndices(q.completed_step_indices, count: q.steps?.count ?? currentStepCounts[q.id] ?? 0),
-            isHabit || !(finalSkill.map { recoverySkills.contains($0) } ?? recoveryQuestIDs.contains(q.id)),
-            !isHabit || (7...365).contains(q.planned_sessions ?? previousSessions[q.id] ?? 7) else {
+            q.skill_id.map({ skillIDs.contains($0) }) ?? true else {
         throw AIProblem("Invalid quest edit.")
-      }
-      if let steps = q.steps, q.completed_step_indices == nil {
-        let cleaned = steps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let counts = Dictionary(grouping: cleaned, by: { $0 }).mapValues(\.count)
-        let required = Dictionary(grouping: completedSteps[q.id] ?? [], by: { $0.trimmingCharacters(in: .whitespacesAndNewlines) }).mapValues(\.count)
-        guard required.allSatisfy({ counts[$0.key, default: 0] >= $0.value }) else {
-          throw AIProblem("Keep completed quest steps when editing the plan.")
-        }
       }
     }
     let removed = Set(deletes)

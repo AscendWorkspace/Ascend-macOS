@@ -31,13 +31,13 @@ integration() {
     run ./native/tests/run-skill-tree.sh
     run ./native/tests/run-quest-tree.sh
     run ./native/tests/run-sessions.sh
-    run ./native/tests/run-routine.sh
 }
 stability() {
     engine
     run ./scripts/build-icon.sh
     # run-stability.sh already includes bridge_smoke.py.
-    run python3 native/tests/bridge_deadline_tests.py
+    engine_dir=$("$ROOT/scripts/engine-path.sh")
+    run env ASCEND_ENGINE_BIN="$ROOT/target/release/ascend-engine" python3 "$engine_dir/tests/ipc/bridge_deadline_tests.py"
     run ./native/tests/run-stability.sh
 }
 case "${1:-all}" in

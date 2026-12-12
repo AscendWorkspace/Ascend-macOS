@@ -14,7 +14,6 @@ struct AIHTTPFailure: LocalizedError {
   var summaryRejected: Bool { [400, 422].contains(status) && parameter?.hasPrefix("reasoning.summary") == true }
   var reasonRejected: Bool { status == 400 && parameter?.hasPrefix("reasoning") == true }
   var cacheOptionsRejected: Bool { [400, 422].contains(status) && (parameter?.contains("prompt_cache") == true || code?.contains("prompt_cache") == true || (code == "unsupported_parameter" && parameter?.hasPrefix("input") == true)) }
-  var routingSchemaRejected: Bool { [400, 422].contains(status) && (parameter?.hasPrefix("text") == true || code == "unsupported_response_format") }
   var modelUnavailable: Bool { status == 404 || ["model_not_found", "unsupported_model", "model_not_available"].contains(code ?? "") }
   var errorDescription: String? {
     if modelUnavailable { return L("The selected AI model is unavailable.") }
@@ -32,12 +31,12 @@ struct AIHTTPFailure: LocalizedError {
 struct AITransport: Sendable {
   let session: URLSession
 
-  init(session override: URLSession? = nil, routing: Bool = false) {
+  init(session override: URLSession? = nil) {
     if let override { session = override; return }
     let configuration = URLSessionConfiguration.ephemeral
     // Reuse a single native URLSession for model calls and connections.
-    configuration.timeoutIntervalForRequest = routing ? 30 : 300
-    configuration.timeoutIntervalForResource = routing ? 60 : 1200
+    configuration.timeoutIntervalForRequest = 300
+    configuration.timeoutIntervalForResource = 1200
     configuration.httpShouldSetCookies = false
     configuration.urlCache = nil
     configuration.urlCredentialStorage = nil
@@ -75,9 +74,9 @@ struct AITransport: Sendable {
   }
 
   func responseRequest(token: String, model: AIModel, oauth: Bool, instructions: String, input: [[String: String]],
-                reasoning: String, tool: AIQuestPermissions?, outputLimit: Int, routingSchema: Bool = false,
+                reasoning: String, tool: AIQuestPermissions?, outputLimit: Int,
                 explicitCache: Bool = false, sharedPrefixAt: Int? = nil, reasoningSummary: Bool = true) throws -> URLRequest {
-    // Recheck the family at the network boundary, including classification and retry.
+    // Recheck the family at the network boundary, including retry.
     guard aiModelFamily(model) != nil else { throw AIProblem("No Luna or Terra models are available.") }
     var request = request("responses", token: token)
     request.timeoutInterval = session.configuration.timeoutIntervalForRequest
@@ -86,15 +85,15 @@ struct AITransport: Sendable {
     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
     request.httpBody = try AIRequestWire.body(model: model, oauth: oauth, instructions: instructions,
       input: input, reasoning: reasoning, tool: tool, outputLimit: outputLimit,
-      routingSchema: routingSchema, explicitCache: explicitCache, sharedPrefixAt: sharedPrefixAt, reasoningSummary: reasoningSummary)
+      explicitCache: explicitCache, sharedPrefixAt: sharedPrefixAt, reasoningSummary: reasoningSummary)
     return request
   }
 
   func response(token: String, model: AIModel, oauth: Bool, instructions: String, input: [[String: String]],
-                reasoning: String, tool: AIQuestPermissions?, outputLimit: Int, routingSchema: Bool = false,
+                reasoning: String, tool: AIQuestPermissions?, outputLimit: Int,
                 explicitCache: Bool = false, sharedPrefixAt: Int? = nil, reasoningSummary: Bool = true, onProgress: (@Sendable (AIStreamProgress) async -> Void)? = nil) async throws -> AIStreamParser {
     let request = try responseRequest(token: token, model: model, oauth: oauth, instructions: instructions,
-      input: input, reasoning: reasoning, tool: tool, outputLimit: outputLimit, routingSchema: routingSchema, explicitCache: explicitCache, sharedPrefixAt: sharedPrefixAt, reasoningSummary: reasoningSummary)
+      input: input, reasoning: reasoning, tool: tool, outputLimit: outputLimit, explicitCache: explicitCache, sharedPrefixAt: sharedPrefixAt, reasoningSummary: reasoningSummary)
     let (bytes, response) = try await session.bytes(for: request)
     defer { bytes.task.cancel() }
     let http = try await Self.check(response, bytes: bytes)

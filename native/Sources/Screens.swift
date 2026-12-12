@@ -132,9 +132,142 @@ private struct LibrarySplit<ListContent: View, Detail: View>: View {
   }
 }
 
+// The drag visits rows between the previous and current pointer positions, so
+// quick mouse movement cannot skip a row. Existing selections are preserved.
+private struct SelectionRowFrames: PreferenceKey {
+  static let defaultValue: [String: CGRect] = [:]
+  static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+    value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+  }
+}
+private extension View {
+  func selectionRow(_ id: String, enabled: Bool) -> some View {
+    background {
+      if enabled {
+        GeometryReader { geometry in
+          Color.clear.preference(key: SelectionRowFrames.self, value: [id: geometry.frame(in: .global)])
+        }.allowsHitTesting(false)
+      }
+    }
+  }
+}
+/// A probe inside the selected list resolves its own (not the whole page's) viewport.
+@MainActor private final class SelectionScrollAnchor: ObservableObject {
+  weak var view: NSView?
+
+  func clamped(_ point: CGPoint) -> CGPoint {
+    guard let clip = view?.enclosingScrollView?.contentView, let window = clip.window else { return point }
+    let bounds = clip.bounds
+    let pointer = clip.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+    let y = clip.isFlipped ? pointer.y - bounds.minY : bounds.maxY - pointer.y
+    return CGPoint(x: point.x, y: point.y + SelectionEdgeScroll.clampedY(y, height: bounds.height) - y)
+  }
+
+  func scrollAtPointer() -> Bool {
+    guard let scroll = view?.enclosingScrollView, let window = scroll.window,
+          let document = scroll.documentView else { return false }
+    let clip = scroll.contentView
+    let bounds = clip.bounds
+    let pointer = clip.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+    let y = clip.isFlipped ? pointer.y - bounds.minY : bounds.maxY - pointer.y
+    let delta = SelectionEdgeScroll.delta(pointerY: y, height: bounds.height) * (clip.isFlipped ? 1 : -1)
+    guard delta != 0 else { return false }
+    let documentBounds = clip.convert(document.bounds, from: document)
+    let maximum = max(documentBounds.minY, documentBounds.maxY - bounds.height)
+    let next = min(maximum, max(documentBounds.minY, bounds.minY + delta))
+    guard abs(next - bounds.minY) > 0.1 else { return false }
+    clip.scroll(to: NSPoint(x: bounds.minX, y: next))
+    scroll.reflectScrolledClipView(clip)
+    return true
+  }
+}
+private struct SelectionScrollProbe: NSViewRepresentable {
+  let anchor: SelectionScrollAnchor
+  func makeNSView(context: Context) -> NSView {
+    let view = Probe(); anchor.view = view; return view
+  }
+  func updateNSView(_ view: NSView, context: Context) { anchor.view = view }
+  private final class Probe: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
+}
+@MainActor private struct DragRowSelection: ViewModifier {
+  let enabled: Bool
+  @Binding var selection: Set<String>
+  @StateObject private var scrollAnchor = SelectionScrollAnchor()
+  @State private var frames: [String: CGRect] = [:]
+  @State private var previous: CGPoint?
+  @State private var lastClamped: CGPoint?
+  @State private var adding = true
+  @State private var visited: Set<String> = []
+  @State private var timer: Timer?
+
+  func body(content: Content) -> some View {
+    content
+      .background { SelectionScrollProbe(anchor: scrollAnchor).allowsHitTesting(false) }
+      .onPreferenceChange(SelectionRowFrames.self) { newFrames in
+        let oldFrames = frames
+        frames = newFrames
+        // The pointer can be stationary while rows move under it. Account for
+        // the swept area of each row, including lazily materialized rows.
+        if let rawPoint = previous {
+          let point = scrollAnchor.clamped(rawPoint)
+          let crossed = Set(newFrames.compactMap { id, frame -> String? in
+            let swept = oldFrames[id].map { $0.union(frame) } ?? frame
+            return swept.minY <= point.y && swept.maxY >= point.y ? id : nil
+          })
+          apply(crossed)
+        }
+      }
+      .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+        .onChanged { value in
+          if previous == nil {
+            guard let first = frames.first(where: { $0.value.contains(value.startLocation) })?.key else { return }
+            adding = !selection.contains(first)
+            previous = value.startLocation
+            lastClamped = value.startLocation
+            visited = []
+            startScrolling()
+          }
+          guard let last = lastClamped else { return }
+          let current = scrollAnchor.clamped(value.location)
+          let top = min(last.y, current.y)
+          let bottom = max(last.y, current.y)
+          apply(Set(frames.filter { _, frame in frame.minY <= bottom && frame.maxY >= top }.map(\.key)))
+          previous = value.location
+          lastClamped = current
+        }
+        .onEnded { _ in reset() }, including: enabled ? .all : .subviews)
+      .onChange(of: enabled) { _ in reset() }
+      .onDisappear { reset() }
+  }
+
+  private func apply(_ crossed: Set<String>) {
+    let new = crossed.subtracting(visited)
+    guard !new.isEmpty else { return }
+    if adding { selection.formUnion(new) } else { selection.subtract(new) }
+    visited.formUnion(new)
+  }
+  private func startScrolling() {
+    guard timer == nil else { return }
+    let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak scrollAnchor] timer in
+      // A lost mouse-up or a disappearing page must not leave a timer alive.
+      MainActor.assumeIsolated {
+        guard NSEvent.pressedMouseButtons & 1 != 0, let scrollAnchor else { timer.invalidate(); return }
+        _ = scrollAnchor.scrollAtPointer()
+      }
+    }
+    self.timer = timer
+    RunLoop.main.add(timer, forMode: .common)
+  }
+  private func reset() { timer?.invalidate(); timer = nil; previous = nil; lastClamped = nil; visited = [] }
+}
+
 private struct LibraryList<Rows: View>: View {
   let filterLabel: String
   @Binding var filter: Int
+  let editing: Bool
+  @Binding var selection: Set<String>
   @ViewBuilder let rows: () -> Rows
 
   var body: some View {
@@ -145,6 +278,7 @@ private struct LibraryList<Rows: View>: View {
       WorkspaceScrollView(.vertical, showsIndicators: false) {
         LazyVStack(alignment: .leading, spacing: 4, content: rows)
           .frame(maxWidth: .infinity, alignment: .leading)
+          .modifier(DragRowSelection(enabled: editing, selection: $selection))
       }
 
       .frame(maxHeight: .infinity)
@@ -585,11 +719,9 @@ struct SkillsView: View {
       titleVisibility: .visible
     ) {
       Button(L("Delete"), role: .destructive) { store.deleteSelectedSkills() }
+      Button("Cancel", role: .cancel) {}
     } message: {
-      Text(
-        store.skillSelection.count > 1
-          ? L("The selected skills and their quests, sessions, and weekly goals will be removed.")
-          : L("The skill and its quests, sessions, and weekly goals will be removed."))
+      Text(L("Skills with history or dependencies will be closed. Sessions, goals and earned XP are preserved."))
     }
   }
   private func revealSkill(fallback: String?) {
@@ -600,7 +732,7 @@ struct SkillsView: View {
   }
   private func skillsSplit(_ visibleSkills: [Skill], questsBySkill: [String: [Quest]]) -> some View {
     LibrarySplit(preferredWidth: $listWidth) {
-      LibraryList(filterLabel: "Skill status", filter: $filter) {
+      LibraryList(filterLabel: "Skill status", filter: $filter, editing: store.skillEditing, selection: $store.skillSelection) {
         ForEach(visibleSkills) { skill in
           skillRow(skill, quests: questsBySkill[skill.id] ?? [])
         }
@@ -627,13 +759,13 @@ struct SkillsView: View {
 
   private func skillDetail(_ skill: Skill) -> some View {
     let quests = state.quests.filter { $0.skill_id == skill.id && $0.status != "Cancelled" && $0.status != "Missed" }
-    let completed = quests.filter { state.questFulfilled($0) }.count
+    let completed = quests.filter { $0.displayStatus == "Completed" }.count
     let sessions = Array(state.sessions.filter { $0.skill_id == skill.id }.reversed())
     let showAllPractice = expandedPractice.contains(skill.id)
     let visibleSessions = showAllPractice ? sessions : Array(sessions.prefix(3))
     return VStack(alignment: .leading, spacing: LibraryLayout.headerSpacing) {
       LibraryHeader(title: skill.displayTitle, toolbar: toolbar,
-                    editLabel: "Edit skill", edit: { store.sheet = .editSkill(skill.id) }, locked: !summary.unlocked_skills.contains(skill.id))
+                    editLabel: skill.isArchived ? nil : "Edit skill", edit: skill.isArchived ? nil : { store.sheet = .editSkill(skill.id) }, locked: !skill.isArchived && !summary.unlocked_skills.contains(skill.id))
       WorkspaceScrollView {
         VStack(alignment: .leading, spacing: 24) {
           DashboardCard(inset: 20) {
@@ -777,6 +909,7 @@ struct SkillsView: View {
       HStack(spacing: 8) {
         Button {
           if store.skillEditing {
+            guard !skill.isArchived else { return }
             if store.skillSelection.contains(skill.id) {
               store.skillSelection.remove(skill.id)
             } else {
@@ -787,7 +920,7 @@ struct SkillsView: View {
           }
         } label: {
           HStack(spacing: 8) {
-            if store.skillEditing {
+            if store.skillEditing && !skill.isArchived {
               Image(
                 systemName: store.skillSelection.contains(skill.id)
                   ? "checkmark.circle.fill" : "circle"
@@ -795,7 +928,7 @@ struct SkillsView: View {
               .foregroundStyle(open ? rowForeground : AppStyle.accent)
             }
             Image(
-              systemName: summary.unlocked_skills.contains(skill.id) ? "circle.hexagongrid" : "lock"
+              systemName: skill.isArchived ? "archivebox" : (summary.unlocked_skills.contains(skill.id) ? "circle.hexagongrid" : "lock")
             )
             .font(.system(size: 14, weight: .light))
             .frame(width: 18)
@@ -815,7 +948,7 @@ struct SkillsView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(open ? .isSelected : []).pointingHandCursor()
-        if !quests.isEmpty {
+        if !quests.isEmpty && !store.skillEditing {
           Button {
             if expanded.contains(skill.id) {
               expanded.remove(skill.id)
@@ -834,15 +967,18 @@ struct SkillsView: View {
         }
       }
       .modifier(CanvasSelection(selected: open))
+      .selectionRow(skill.id, enabled: store.skillEditing && !skill.isArchived)
       .contextMenu {
-        Button("Edit") { store.sheet = .editSkill(skill.id) }
-        Button("Delete", role: .destructive) {
-          if !store.skillEditing { store.skillSelection = [skill.id] }
-          else { store.skillSelection.insert(skill.id) }
-          store.confirmSkillDelete = true
+        if !skill.isArchived {
+          Button("Edit") { store.sheet = .editSkill(skill.id) }
+          Button("Delete", role: .destructive) {
+            if !store.skillEditing { store.skillSelection = [skill.id] }
+            else { store.skillSelection.insert(skill.id) }
+            store.confirmSkillDelete = true
+          }
         }
       }.disabled(store.busy)
-      if shown {
+      if shown && !store.skillEditing {
         if quests.isEmpty {
           Text("No quests yet")
             .font(.system(size: 12))
@@ -884,7 +1020,7 @@ struct QuestsView: View {
   @State private var selected: String?
   private var quests: [Quest] {
     state.quests.reversed().filter {
-      (filter == 2 || (filter == 0 ? !$0.closed : $0.closed))
+      (filter == 2 || $0.libraryClosed == (filter == 1))
         && (search.isEmpty || $0.title.localizedCaseInsensitiveContains(search))
     }
   }
@@ -898,6 +1034,12 @@ struct QuestsView: View {
     .onChange(of: visibleQuests.map(\.id)) { ids in
       if selected == nil || !ids.contains(selected ?? "") { selected = ids.first }
     }
+    .confirmationDialog("Delete selected quests?", isPresented: $store.confirmQuestDelete, titleVisibility: .visible) {
+      Button("Delete", role: .destructive) { store.deleteSelectedQuests() }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text(L("Selected: %d", store.questSelection.count) + "\n" + L("Quests without history will be deleted. Quests with saved progress will be moved to closed quests; sessions and earned XP are preserved."))
+    }
   }
   private func revealQuest(fallback: String?) {
     if let id = store.libraryQuestID, state.quest(id) != nil {
@@ -908,7 +1050,7 @@ struct QuestsView: View {
   private func questSplit(_ quests: [Quest]) -> some View {
     let practice = QuestPractice.totals(state.sessions)
     return LibrarySplit(preferredWidth: $listWidth) {
-      LibraryList(filterLabel: "Quest status", filter: $filter) {
+      LibraryList(filterLabel: "Quest status", filter: $filter, editing: store.questEditing, selection: $store.questSelection) {
         ForEach(quests) { quest in
           questRow(quest)
         }
@@ -943,9 +1085,10 @@ struct QuestsView: View {
   private func questDetail(_ quest: Quest, practice: [String: QuestPractice]) -> some View {
     let saved = practice[quest.id] ?? QuestPractice()
     let unlocked = summary.unlocked_quests.contains(quest.id)
+    let archivedSkill = state.skills.contains { $0.id == quest.skill_id && $0.isArchived }
     return VStack(alignment: .leading, spacing: LibraryLayout.headerSpacing) {
       LibraryHeader(title: quest.title, toolbar: toolbar,
-                    editLabel: "Edit quest", edit: { store.sheet = .editQuest(quest.id) }, locked: !unlocked)
+                    editLabel: archivedSkill ? nil : "Edit quest", edit: archivedSkill ? nil : { store.sheet = .editQuest(quest.id) }, locked: !unlocked)
       WorkspaceScrollView {
         VStack(alignment: .leading, spacing: 24) {
           DashboardCard(inset: 20) {
@@ -954,7 +1097,7 @@ struct QuestsView: View {
                             symbol: "clock", detail: "Estimated time")
               LibraryMetricDivider()
               if quest.kind == "Habit" {
-                LibraryMetric(title: "Days to establish", value: "\(quest.sessionTarget)",
+                LibraryMetric(title: "Duration in days", value: quest.durationLabel,
                               symbol: "calendar", detail: "Every day")
               } else {
                 LibraryMetric(title: "Sessions", value: "\(saved.sessions) / \(quest.sessionTarget)",
@@ -1046,7 +1189,7 @@ struct QuestsView: View {
   }
 
   private func questStatusColor(_ quest: Quest) -> Color {
-    switch quest.status {
+    switch quest.displayStatus {
     case "Completed": return AppStyle.mint
     case "Active": return AppStyle.accent
     case "Paused": return AppStyle.amber
@@ -1061,9 +1204,16 @@ struct QuestsView: View {
     let icon = QuestStatusIcon(quest, today: summary.today)
     let iconColor = icon?.color ?? Color.secondary
     return Button {
-      selected = quest.id
+      if store.questEditing {
+        if store.questSelection.contains(quest.id) { store.questSelection.remove(quest.id) }
+        else { store.questSelection.insert(quest.id) }
+      } else { selected = quest.id }
     } label: {
       HStack(spacing: 8) {
+        if store.questEditing {
+          Image(systemName: store.questSelection.contains(quest.id) ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(chosen ? rowForeground : AppStyle.accent)
+        }
         Image(systemName: icon?.rawValue ?? "checklist")
           .font(.system(size: 15, weight: .medium))
           .frame(width: 18)
@@ -1081,7 +1231,9 @@ struct QuestsView: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain).pointingHandCursor()
+    .selectionRow(quest.id, enabled: store.questEditing)
     .contextMenu { questContextActions(quest) }
+    .disabled(store.busy && store.questEditing)
     .accessibilityValue(Text(verbatim: icon == .missed ? L("Missed") : quest.statusName))
     .accessibilityAddTraits(chosen ? .isSelected : [])
   }
@@ -1089,7 +1241,7 @@ struct QuestsView: View {
 
 private extension QuestStatusIcon {
   init?(_ quest: Quest, today: String) {
-    switch quest.status {
+    switch quest.displayStatus {
     case "Completed": self = .completed
     case "Cancelled": self = .cancelled
     case "Missed": self = .missed
@@ -1537,7 +1689,7 @@ struct AnalyticsView: View {
         } else {
           EmptyState(
             symbol: "checkmark.seal",
-            title: "Accept a daily plan or create a routine to start building your discipline history.",
+            title: "Complete Every day quests to start building your discipline history.",
             compact: true
           )
         }
@@ -1567,7 +1719,6 @@ struct AnalyticsView: View {
 
 struct JournalView: View {
   @State private var confirmClearActivity = false
-  @State private var deletingEntry: String?
   @Environment(\.locale) private var locale
   @EnvironmentObject private var store: Store
   let state: GameState
@@ -1629,13 +1780,15 @@ struct JournalView: View {
       }
     }.tint(.primary)
       .onAppear { store.journalTab = tab }
-      .onChange(of: tab) { store.journalTab = $0 }
-      .confirmationDialog("Delete journal entry?", isPresented: Binding(get: { deletingEntry != nil }, set: { if !$0 { deletingEntry = nil } }), titleVisibility: .visible) {
-        Button("Cancel", role: .cancel) { deletingEntry = nil }
-        Button("Delete", role: .destructive) {
-          if let id = deletingEntry { store.send("delete_journal", ["id": id]) }
-          deletingEntry = nil
-        }
+      .onChange(of: tab) { value in
+        store.journalTab = value
+        if value != 0 { store.endEntryEditing() }
+      }
+      .confirmationDialog("Delete selected entries?", isPresented: $store.confirmEntryDelete, titleVisibility: .visible) {
+        Button("Cancel", role: .cancel) {}
+        Button("Delete", role: .destructive) { store.deleteSelectedEntries() }
+      } message: {
+        Text(L("Selected: %d", store.entrySelection.count) + "\n" + L("The selected journal entries will be permanently removed."))
       }
       .alert("Clear all activity?", isPresented: $confirmClearActivity) {
         Button("Cancel", role: .cancel) {}
@@ -1659,13 +1812,32 @@ struct JournalView: View {
           Text(dateText(group.day)).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
             .accessibilityAddTraits(.isHeader)
           ForEach(group.entries) { entry in
-            JournalEntryText(text: entry.text,
-              edit: { if !store.busy { store.sheet = .editJournal(entry.id) } },
-              delete: { if !store.busy { deletingEntry = entry.id } })
-              .frame(maxWidth: .infinity, alignment: .leading)
+            if store.entryEditing {
+              Button {
+                if store.entrySelection.contains(entry.id) { store.entrySelection.remove(entry.id) }
+                else { store.entrySelection.insert(entry.id) }
+              } label: {
+                HStack(alignment: .top, spacing: 10) {
+                  Image(systemName: store.entrySelection.contains(entry.id) ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(AppStyle.accent)
+                  Text(verbatim: entry.text).font(.system(size: 14)).lineSpacing(5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+              }.buttonStyle(.plain).pointingHandCursor()
+                .selectionRow(entry.id, enabled: true).disabled(store.busy)
+            } else {
+              JournalEntryText(text: entry.text,
+                edit: { if !store.busy { store.sheet = .editJournal(entry.id) } },
+                delete: { if !store.busy {
+                  store.entrySelection = [entry.id]
+                  store.confirmEntryDelete = true
+                } })
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
           }
         }
       }
+      .modifier(DragRowSelection(enabled: store.entryEditing, selection: $store.entrySelection))
     }
   }
   @ViewBuilder private func activity(_ events: [GameEvent]) -> some View {
@@ -1697,7 +1869,7 @@ struct JournalView: View {
     "mastery_verified": "Mastery verified", "checkin": "Check-in updated",
     "target_set": "Weekly goal set", "quest_status": "Quest status changed",
     "profile_created": "Profile created", "import": "Data restored",
-    "routine_updated": "Routine updated",
+    "quest_deleted": "Quest deleted",
   ]
 
   private func eventTitle(_ kind: String) -> String {

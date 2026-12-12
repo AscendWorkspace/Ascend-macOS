@@ -74,6 +74,12 @@ import UniformTypeIdentifiers
   @Published var skillEditing = false
   @Published var skillSelection: Set<String> = []
   @Published var confirmSkillDelete = false
+  @Published var questEditing = false
+  @Published var questSelection: Set<String> = []
+  @Published var confirmQuestDelete = false
+  @Published var entryEditing = false
+  @Published var entrySelection: Set<String> = []
+  @Published var confirmEntryDelete = false
   @Published var busy = false
   private var tickPending = false
   private var lastRefresh = Date()
@@ -202,7 +208,7 @@ import UniformTypeIdentifiers
         for item in abandoned { item.result?(error.localizedDescription, nil) }
       case .success(let response):
         if response.ok { self.backupWarning = response.backup_warning }
-        if (operation.command == "load" && response.ok && response.metadata == nil) || response.metadata.map({ $0.protocol_version != 1 }) == true {
+        if (operation.command == "load" && response.ok && response.metadata == nil) || response.metadata.map({ $0.protocol_version != 2 }) == true {
           self.engineUnavailable = true
           self.protocolRejected = true
           self.error = L("Incompatible local engine protocol.")
@@ -254,7 +260,6 @@ import UniformTypeIdentifiers
           }
           self.error = response.error ?? "Не удалось сохранить изменения"
           operation.result?(self.error, nil)
-          if operation.command == "routine_check" { self.send("load") }
         }
       }
       self.runNext()
@@ -294,7 +299,13 @@ import UniformTypeIdentifiers
 
   private func tick() {
     guard !terminating, state != nil, !tickPending, error == nil else { return }
-    guard state?.active?.running == true || Date().timeIntervalSince(lastRefresh) >= 30 else {
+    let formatter = DateFormatter()
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = .autoupdatingCurrent
+    formatter.dateFormat = "yyyy-MM-dd"
+    let dayChanged = summary?.today != formatter.string(from: Date())
+    guard dayChanged || state?.active?.running == true || Date().timeIntervalSince(lastRefresh) >= 30 else {
       return
     }
     lastRefresh = Date()
@@ -412,9 +423,11 @@ import UniformTypeIdentifiers
     self.page = page
     if page != .skillTree && page != .settings { questTreeSkill = nil }
     if page != .skills { endSkillEditing() }
+    if page != .quests { endQuestEditing() }
+    if page != .journal { endEntryEditing() }
   }
   func openQuestTree(_ skillID: String) {
-    endSkillEditing()
+    endSelectionEditing()
     questTreeSkill = skillID
     page = .skillTree
   }
@@ -484,7 +497,7 @@ import UniformTypeIdentifiers
     saveQuest(
       id: quest.id, title: quest.title, outcome: quest.outcome, skillID: quest.skill_id,
       kind: quest.kind, priority: quest.priority, minutes: quest.estimate_minutes,
-      sessions: quest.sessionTarget, difficulty: quest.difficulty,
+      sessions: quest.kind == "Habit" ? quest.habitDuration : quest.sessionTarget, difficulty: quest.difficulty,
       bonus: Int(quest.bonus_milli / 1000), deadline: quest.deadline, dependencies: dependencies,
       steps: steps.map { ["id": $0.id, "title": $0.title, "done": $0.done] },
       preservedBonus: quest.bonus_milli, then: then
@@ -492,6 +505,7 @@ import UniformTypeIdentifiers
   }
   func openSettings() {
     if page != .settings { settingsFrom = page ?? .character }
+    endSelectionEditing()
     page = .settings
   }
   func closeSettings() {
@@ -502,19 +516,32 @@ import UniformTypeIdentifiers
     skillSelection = []
     confirmSkillDelete = false
   }
-  func deleteSelectedSkills() {
-    let ids = Array(skillSelection)
-    guard !ids.isEmpty else { return }
-    deleteSkills(ids[...])
+  func endQuestEditing() {
+    questEditing = false
+    questSelection = []
+    confirmQuestDelete = false
   }
-  private func deleteSkills(_ remaining: ArraySlice<String>) {
-    guard let id = remaining.first else {
-      endSkillEditing()
-      return
-    }
-    send("delete_skill", ["id": id]) { [weak self] in
-      self?.deleteSkills(remaining.dropFirst())
-    }
+  func endEntryEditing() {
+    entryEditing = false
+    entrySelection = []
+    confirmEntryDelete = false
+  }
+  func endSelectionEditing() {
+    endSkillEditing()
+    endQuestEditing()
+    endEntryEditing()
+  }
+  func deleteSelectedSkills() {
+    guard !busy, !skillSelection.isEmpty else { return }
+    send("delete_skills", ["ids": skillSelection.sorted()]) { [weak self] in self?.endSkillEditing() }
+  }
+  func deleteSelectedQuests() {
+    guard !busy, !questSelection.isEmpty else { return }
+    send("delete_quests", ["ids": questSelection.sorted()]) { [weak self] in self?.endQuestEditing() }
+  }
+  func deleteSelectedEntries() {
+    guard !busy, !entrySelection.isEmpty else { return }
+    send("delete_journals", ["ids": entrySelection.sorted()]) { [weak self] in self?.endEntryEditing() }
   }
   func finish(_ quest: Quest? = nil) {
     if let active = state?.active {
@@ -524,7 +551,7 @@ import UniformTypeIdentifiers
           current.id, current.quest_id, current.elapsed_seconds, current.notes)
       }
       if active.running { send("pause", then: show) } else { show() }
-    } else if let quest {
+    } else if let quest, available(quest) {
       sheet = .finish(UUID().uuidString.lowercased(), quest.id, quest.estimate_minutes * 60, "")
     }
   }
@@ -546,9 +573,9 @@ import UniformTypeIdentifiers
   var strictLogging: Bool { state?.settings.strict_mode == true }
   func available(_ quest: Quest) -> Bool {
     guard let state, let summary else { return false }
-    return !quest.closed && summary.unlocked_quests.contains(quest.id)
+    return !quest.closed && quest.status != "Paused" && summary.unlocked_quests.contains(quest.id)
       && !(quest.kind == "Habit"
-        && state.sessions.contains { $0.quest_id == quest.id && $0.day == summary.today })
+        && state.sessions.contains { $0.quest_id == quest.id && $0.day == summary.today && $0.completed_quest })
   }
   private func handleShortcut(_ event: NSEvent) -> Bool {
     if event.keyCode == 53, sheet != nil, NSApp.keyWindow?.attachedSheet == nil,
@@ -556,8 +583,34 @@ import UniformTypeIdentifiers
       sheet = nil
       return true
     }
+    if event.keyCode == 53, sheet == nil, !inputOverlayPresented,
+       !confirmSkillDelete, !confirmQuestDelete, !confirmEntryDelete,
+       NSApp.keyWindow?.attachedSheet == nil,
+       event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+       skillEditing || questEditing || entryEditing {
+      endSelectionEditing()
+      return true
+    }
     guard UserDefaults.standard.object(forKey: "shortcutsEnabled") as? Bool ?? true else {
       return false
+    }
+    if [51, 117].contains(event.keyCode),
+       event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+       sheet == nil, !inputOverlayPresented, !busy,
+       !confirmSkillDelete, !confirmQuestDelete, !confirmEntryDelete,
+       let window = event.window, window === NSApp.keyWindow,
+       window.attachedSheet == nil, NSApp.modalWindow == nil,
+       (window.firstResponder as? NSTextView)?.isEditable != true {
+      // Both the Mac Delete (backspace) key and Forward Delete open confirmation.
+      switch page {
+      case .skills where skillEditing && !skillSelection.isEmpty:
+        if !event.isARepeat { confirmSkillDelete = true }; return true
+      case .quests where questEditing && !questSelection.isEmpty:
+        if !event.isARepeat { confirmQuestDelete = true }; return true
+      case .journal where journalTab == 0 && entryEditing && !entrySelection.isEmpty:
+        if !event.isARepeat { confirmEntryDelete = true }; return true
+      default: break
+      }
     }
     let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
     guard modifiers == .command else { return false }
@@ -567,10 +620,20 @@ import UniformTypeIdentifiers
     case 20: navigate(.quests)
     case 21: navigate(.balance)
     case 17:
-      guard !event.isARepeat, !busy, sheet == nil, !inputOverlayPresented else { return true }
-      switch page {
-      case .dashboard, .skills: sheet = .skill
-      case .quests: newQuest()
+      // A form can own its own shortcut; never create behind an open dialog.
+      guard sheet == nil, !inputOverlayPresented, !busy,
+        !confirmSkillDelete, !confirmQuestDelete, !confirmEntryDelete,
+        let window = event.window, window === NSApp.keyWindow,
+        window.attachedSheet == nil, NSApp.modalWindow == nil,
+        state?.settings.onboarded == true else { return false }
+      guard !event.isARepeat else { return true }
+      switch page ?? .dashboard {
+      case .dashboard: newQuest()
+      case .skills where !skillEditing: sheet = .skill
+      case .quests where !questEditing: newQuest()
+      case .skillTree:
+        if questTreeSkill == nil { sheet = .skill } else { newQuest() }
+      case .balance: sheet = .target
       case .journal where journalTab == 0: sheet = .journal
       default: return false
       }

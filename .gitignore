@@ -12,3 +12,7 @@ __pycache__/
 DerivedData/
 *.xcuserstate
 *.dSYM
+
+# Engine source belongs to a separate private checkout.
+/engine/
+/ascend-engine/

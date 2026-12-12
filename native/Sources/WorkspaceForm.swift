@@ -16,7 +16,7 @@ struct WorkspaceDialog<Content: View>: View {
   @ViewBuilder let content: () -> Content
 
   private var scrollLimit: CGFloat { min(550, max(240, viewportHeight - 116)) }
-  private var bodyHeight: CGFloat { min(preferredBodyHeight ?? scrollLimit, scrollLimit) }
+  private var bodyLimit: CGFloat { min(preferredBodyHeight ?? scrollLimit, scrollLimit) }
 
   var body: some View {
     if #available(macOS 15, *) {
@@ -36,16 +36,7 @@ struct WorkspaceDialog<Content: View>: View {
       .padding(.horizontal, 22).padding(.vertical, 16)
 
       RowDivider()
-      // Keep the viewport independent of the content's height. Expanding a form
-      // must grow its scrollable document, not the fitted sheet itself.
-      WorkspaceScrollView(.vertical, showsIndicators: true) {
-        VStack(alignment: .leading, spacing: 12, content: content)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, 22).padding(.vertical, 14)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      .scrollDisabled(false)
-      .frame(height: bodyHeight)
+      WorkspaceDialogBody(maxHeight: bodyLimit, content: content)
     }
     .frame(width: 550)
     .fixedSize(horizontal: false, vertical: true)
@@ -57,6 +48,28 @@ struct WorkspaceDialog<Content: View>: View {
     .onReceive(NotificationCenter.default.publisher(for: .ascendSave)) { _ in
       if presentation == store.sheetGeneration && store.sheet != nil && valid && !store.busy { save() }
     }
+  }
+}
+
+/// One inset and sizing rule for short and long modal forms. Measure the
+/// document, not the viewport, so content changes cannot feed back into it.
+struct WorkspaceDialogBody<Content: View>: View {
+  let maxHeight: CGFloat
+  @ViewBuilder let content: () -> Content
+  @State private var measuredHeight: CGFloat? = nil
+
+  var body: some View {
+    WorkspaceScrollView(.vertical, showsIndicators: true) {
+      VStack(alignment: .leading, spacing: 12, content: content)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 22).padding(.vertical, 16)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self, of: { ceil($0.size.height) }) { height in
+          if height > 0 && measuredHeight != height { measuredHeight = height }
+        }
+    }
+    .scrollDisabled(false)
+    .frame(height: WorkspaceDialogSizing.height(measured: measuredHeight, limit: maxHeight))
   }
 }
 
@@ -214,6 +227,7 @@ struct WorkspaceTextField: View {
   @Binding var text: String
   var limit: Int? = nil
   var showsLabel = true
+  var initiallyFocused = false
   @FocusState private var focused: Bool
 
   var body: some View {
@@ -232,6 +246,7 @@ struct WorkspaceTextField: View {
         .modifier(WorkspaceInputChrome(active: focused))
         .focused($focused)
     }
+    .onAppear { if initiallyFocused { focused = true } }
     .onChange(of: text) { value in
       if let limit, value.count > limit { text = String(value.prefix(limit)) }
     }

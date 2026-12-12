@@ -76,7 +76,6 @@ import SwiftUI
     }
     .defaultSize(width: 1120, height: 760)
     .windowResizability(.contentMinSize)
-    .windowStyle(.hiddenTitleBar)
     .commands {
       CommandGroup(after: .newItem) {
         Button(L("New quest…")) { store.newQuest() }
@@ -314,15 +313,15 @@ private struct TrayOrb: View {
 }
 
 private enum WindowTool: String, Identifiable {
-  case newQuest, newSkill, deleteSkills, cancelEdit, selectSkills,
+  case newQuest, newSkill, deleteSkills, deleteQuests, deleteEntries, cancelEdit, selectSkills, selectQuests, selectEntries,
     settings, skillTree, milestones
   var id: String { rawValue }
   var symbol: String {
     switch self {
     case .newQuest, .newSkill: "plus"
-    case .deleteSkills: "trash"
+    case .deleteSkills, .deleteQuests, .deleteEntries: "trash"
     case .cancelEdit: "xmark"
-    case .selectSkills: "checkmark.circle"
+    case .selectSkills, .selectQuests, .selectEntries: "checkmark"
     case .settings: "gearshape"
     case .skillTree: "point.3.filled.connected.trianglepath.dotted"
     case .milestones: "checkmark.seal"
@@ -335,6 +334,10 @@ private enum WindowTool: String, Identifiable {
     case .deleteSkills: "Delete skill"
     case .cancelEdit: "Cancel"
     case .selectSkills: "Select skills"
+    case .selectQuests: "Select quests"
+    case .selectEntries: "Select entries"
+    case .deleteQuests: "Delete quests"
+    case .deleteEntries: "Delete entries"
     case .settings: "Settings"
     case .skillTree: "Skill tree"
     case .milestones: "Milestones"
@@ -344,11 +347,13 @@ private enum WindowTool: String, Identifiable {
 
 @MainActor private func windowTools(_ store: Store) -> [WindowTool] {
   switch store.page ?? .dashboard {
-  case .quests: [.newQuest]
+  case .quests: store.questEditing ? [.deleteQuests, .cancelEdit] : [.newQuest, .selectQuests]
   case .skills:
     store.skillEditing ? [.deleteSkills, .cancelEdit] : [.skillTree, .newSkill, .selectSkills]
   case .character: [.milestones, .settings]
-  case .dashboard, .balance, .journal, .analytics, .settings: []
+  case .journal:
+    store.journalTab != 0 ? [] : (store.entryEditing ? [.deleteEntries, .cancelEdit] : [.selectEntries])
+  case .dashboard, .balance, .analytics, .settings: []
   case .skillTree: store.questTreeSkill == nil ? [.newSkill] : [.newQuest]
   }
 }
@@ -360,6 +365,16 @@ struct WindowToolbar: View {
     let tools = windowTools(store)
     if #available(macOS 26, *) {
       LiquidWindowToolbar(tools: tools)
+    } else if [.skills, .quests, .journal].contains(store.page ?? .dashboard) {
+      if !tools.isEmpty {
+        HStack(spacing: 0) {
+          ForEach(tools) { tool in
+            WindowToolButton(tool: tool)
+          }
+        }
+        .padding(.horizontal, tools.count > 1 ? 4 : 0)
+        .background(.regularMaterial, in: Capsule())
+      }
     } else {
       HStack(spacing: 8) {
         ForEach(tools) { tool in
@@ -570,11 +585,19 @@ private struct WindowToolButton: View {
   var leading: CGFloat = 0
   var trailing: CGFloat = 0
   var circular = false
-  private var disabled: Bool { tool == .deleteSkills && store.skillSelection.isEmpty }
+  private var disabled: Bool {
+    switch tool {
+    case .deleteSkills: store.busy || store.skillSelection.isEmpty
+    case .deleteQuests: store.busy || store.questSelection.isEmpty
+    case .deleteEntries: store.busy || store.entrySelection.isEmpty
+    default: false
+    }
+  }
   var body: some View {
     Button { if acceptClick { run() } } label: {
       Image(systemName: tool.symbol)
-      .font(.system(size: 15, weight: .medium))
+      .font(.system(size: tool.symbol == "checkmark" ? 20 : 15,
+                    weight: tool.symbol == "checkmark" ? .semibold : .medium))
       .foregroundStyle(AppChrome.controlInk(scheme: scheme))
       .frame(width: WorkspaceHeaderLayout.controlSize, height: WorkspaceHeaderLayout.controlSize)
       .padding(.leading, leading)
@@ -599,8 +622,16 @@ private struct WindowToolButton: View {
     case .newQuest: store.newQuest()
     case .newSkill: store.sheet = .skill
     case .deleteSkills: store.confirmSkillDelete = true
-    case .cancelEdit: store.endSkillEditing()
-    case .selectSkills: store.skillEditing = true
+    case .deleteQuests: store.confirmQuestDelete = true
+    case .deleteEntries: store.confirmEntryDelete = true
+    case .cancelEdit: store.endSelectionEditing()
+    case .selectQuests: store.questEditing = true
+    case .selectEntries:
+      store.entrySelection = []
+      store.entryEditing = true
+    case .selectSkills:
+      store.skillSelection = []
+      store.skillEditing = true
     case .settings: store.openSettings()
     case .skillTree: store.navigate(.skillTree)
     case .milestones: store.sheet = .milestones
@@ -808,6 +839,12 @@ struct RootView: View {
   @AppStorage("motionEffects") private var sheetMotion = MotionPreference.system
   @Environment(\.accessibilityReduceMotion) private var reduceSheetMotion
   @State private var searchSubmission = UUID()
+  @SceneStorage("mainSidebarWidth") private var sidebarWidth = Double(WorkspaceWindowSizing.defaultSidebarWidth)
+  @State private var workspaceWidth: CGFloat = 1120
+  @State private var mainWindowFullScreen = false
+  private var minimumWindowWidth: CGFloat {
+    WorkspaceWindowSizing.minimumWidth(sidebarWidth: CGFloat(sidebarWidth))
+  }
   @SceneStorage("journalFilter") private var journalTab = 0
   @SceneStorage("skillStatusFilter") private var skillFilter = 0
   @SceneStorage("questStatusFilter") private var questFilter = 0
@@ -842,7 +879,6 @@ struct RootView: View {
         if let warning = store.backupWarning { Label(L("Backup unavailable") + ": " + englishText(warning), systemImage: "exclamationmark.triangle").font(.caption).padding(8).background(.regularMaterial).textSelection(.enabled) }
       }.padding(.top, 56)
     }
-    .frame(minWidth: 860, minHeight: 620)
     .overlay {
       OrbLightningOverlay(target: orbLightningTarget)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -870,7 +906,6 @@ struct RootView: View {
     .onChange(of: orbPanelVisible) { store.inputOverlayPresented = $0 }
     .onChange(of: store.sheet != nil) { shown in if shown { dismissOrbPanel() } }
     .background(AppChrome.canvas(scheme: scheme).ignoresSafeArea())
-    .modifier(WorkspaceWindowChrome())
     .onAppear { paintWindow() }
     .onChange(of: scheme) { _ in paintWindow() }
     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { sheetViewportHeight = $0 }
@@ -937,6 +972,13 @@ struct RootView: View {
         )
       }
     }
+    .frame(minWidth: minimumWindowWidth, minHeight: WorkspaceWindowSizing.minimumHeight)
+    .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { workspaceWidth = $0 }
+    .background {
+      MainWindowConfiguration(minimumWidth: minimumWindowWidth, scheme: scheme,
+                              isFullScreen: $mainWindowFullScreen)
+        .allowsHitTesting(false)
+    }
   }
 
   private func workspace(state: GameState, summary: Summary) -> some View {
@@ -944,7 +986,8 @@ struct RootView: View {
     let searchTitle = searchTitle(for: page)
     let controls = controls(for: page)
     return HStack(spacing: 0) {
-      SidebarIsland(profile: state.settings)
+      SidebarIsland(profile: state.settings, savedWidth: $sidebarWidth,
+                    windowWidth: workspaceWidth, isFullScreen: mainWindowFullScreen)
       VStack(spacing: 0) {
         if page == .skillTree {
           WorkspaceHeader {
@@ -1042,9 +1085,6 @@ struct RootView: View {
   private func paintWindow() {
     if let url = Bundle.main.url(forResource: scheme == .dark ? "ASCEND-AppIcon" : "ASCEND-Light", withExtension: "icns"),
        let icon = NSImage(contentsOf: url) { NSApp.applicationIconImage = icon }
-    for window in NSApp.windows where window.title == "ASCEND" {
-      window.backgroundColor = AppChrome.windowBackground(scheme: scheme)
-    }
   }
   private func goBack() {
     if [.skills, .quests].contains(store.page), !store.libraryHistory.isEmpty { store.libraryBack() }
@@ -1564,7 +1604,6 @@ struct OnboardingView: View {
   @Environment(\.locale) private var locale
   @Environment(\.colorScheme) private var scheme
   @EnvironmentObject var store: Store
-  @State private var routineRows = RoutineDraft.blank
   @State private var step = 1
   @State private var name = ""
   @State private var avatar: String?
@@ -1576,18 +1615,16 @@ struct OnboardingView: View {
       AppChrome.canvas(scheme: scheme)
       VStack(spacing: 20) {
         HStack(spacing: 10) {
-          ForEach(1...3, id: \.self) { index in
+          ForEach(1...2, id: \.self) { index in
             Text("\(index)").font(.system(size: 12, weight: .semibold)).frame(width: 28, height: 28)
               .background(Color.primary.opacity(index == step ? 0.12 : 0.04), in: Circle())
               .foregroundStyle(index == step ? Color.primary : Color.secondary)
           }
-        }.accessibilityElement(children: .ignore).accessibilityLabel(Text(L("Step %d of 3", step)))
+        }.accessibilityElement(children: .ignore).accessibilityLabel(Text(L("Step %d of 2", step)))
         if step == 1 {
           profileStep
-        } else if step == 2 {
-          setupStep
         } else {
-          routineStep
+          setupStep
         }
       }
     }
@@ -1657,39 +1694,13 @@ struct OnboardingView: View {
           Button("Back") { step = 1 }
             .buttonStyle(.borderless).pointingHandCursor()
           Spacer()
-          Button { step = 3 } label: { Text("Continue").modifier(WorkspaceActionLabel()) }
+          Button { finish() } label: { Text("Get started").modifier(WorkspaceActionLabel()) }
             .buttonStyle(DashboardOutlineButton())
             .controlSize(.large).pointingHandCursor()
             .disabled(trimmedName.isEmpty || store.busy)
             .keyboardShortcut(.defaultAction)
         }
       }
-    }
-  }
-  private var routineStep: some View {
-    OnboardingPanel(width: 580) {
-      VStack(alignment: .leading, spacing: 18) {
-        HStack(spacing: 6) {
-          Text("Create your daily routine").font(.system(size: 21, weight: .semibold))
-          HintButton(
-            text: "Choose a few real actions. A routine adds up to 40 discipline points from finished days, and one item counts less than a full list."
-          )
-        }
-        WorkspaceScrollView {
-          RoutineDraftList(rows: $routineRows).padding(2)
-        }.frame(height: min(260, CGFloat(routineRows.count) * 44 + 36))
-        if !RoutineDraft.titles(routineRows).isEmpty && !RoutineDraft.valid(routineRows) {
-          Text("Use unique names, up to 100 characters each.").font(.system(size: 11)).foregroundStyle(AppStyle.amber)
-        }
-        HStack {
-          Button("Back") { step = 2 }.buttonStyle(.borderless).pointingHandCursor()
-          Spacer()
-          Button("Set up later") { finish(withRoutine: false) }.pointingHandCursor().disabled(store.busy)
-          Button { finish(withRoutine: true) } label: { Text("Get started").modifier(WorkspaceActionLabel()) }
-            .buttonStyle(DashboardOutlineButton()).controlSize(.large).pointingHandCursor()
-            .disabled(!RoutineDraft.valid(routineRows) || store.busy).keyboardShortcut(.defaultAction)
-        }
-      }.disabled(store.busy)
     }
   }
   private func pickPhoto() {
@@ -1700,12 +1711,11 @@ struct OnboardingView: View {
       }
     }
   }
-  private func finish(withRoutine: Bool) {
-    guard !trimmedName.isEmpty, !withRoutine || RoutineDraft.valid(routineRows) else { return }
+  private func finish() {
+    guard !trimmedName.isEmpty, !store.busy else { return }
     let chosenAvatar = avatar
     let chosenName = trimmedName
-    var values: [String: any Sendable] = ["name": chosenName, "minutes": 90, "starter": false]
-    if withRoutine { values["routine_items"] = RoutineDraft.titles(routineRows) }
+    let values: [String: any Sendable] = ["name": chosenName, "minutes": 90, "starter": false]
     store.send("onboard", values) {
       guard let chosenAvatar else { return }
       store.send(

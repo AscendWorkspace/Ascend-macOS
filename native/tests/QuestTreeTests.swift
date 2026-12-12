@@ -90,7 +90,7 @@ import Foundation
     precondition(empty.verificationCap("local") == 1)
 
     var habit = quest("days", kind: "Habit")
-    habit.planned_sessions = 1
+    habit.planned_sessions = 0
     var days = state
     days.quests = [habit]
     days.sessions = (1...6).map { offset in

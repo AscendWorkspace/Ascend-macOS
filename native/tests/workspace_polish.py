@@ -8,6 +8,18 @@ assert 'view.autohidesScrollers = true' in scroll
 assert 'view.verticalScroller?.controlSize = .mini' in scroll
 assert 'view.horizontalScroller?.controlSize = .mini' in scroll
 assert 'scrollEdgeEffectHidden(true, for: .all)' in scroll
+assert 'NSWindow.didUpdateNotification' in scroll
+assert 'NSScroller.preferredScrollerStyleDidChangeNotification' in scroll
+assert 'override func viewWillDraw()' in scroll
+assert scroll.index('applyScrollerStyle(to: view)') < scroll.index('guard scroll !== view')
+for tree in ['SkillTreeView.swift', 'QuestTreeView.swift']:
+    assert 'PageFrame(showsIndicators: false)' in (root / tree).read_text()
+forms = (root / 'Forms.swift').read_text()
+dialog = (root / 'WorkspaceForm.swift').read_text()
+assert 'WorkspaceDialogBody(maxHeight: height)' in forms
+assert 'WorkspaceDialogBody(maxHeight: bodyLimit' in dialog
+assert '.padding(.horizontal, 22).padding(.vertical, 16)' in dialog
+assert 'WorkspaceDialogSizing.height(measured: measuredHeight' in dialog
 for path in root.glob('*.swift'):
     if path.name == 'WorkspaceScrolling.swift': continue
     assert not re.search(r'\bScrollView\s*[({]', path.read_text()), path.name

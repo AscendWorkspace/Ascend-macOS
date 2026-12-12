@@ -312,7 +312,7 @@ struct AIQuestLocalEdit: Sendable {
     case .priority: .integer(quest.priority)
     case .difficulty: .number(quest.difficulty)
     case .minutes: .integer(quest.estimate_minutes)
-    case .plannedSessions: .integer(quest.sessionTarget)
+    case .plannedSessions: .integer(quest.aiSessionTarget)
     default: nil
     }
   }
@@ -737,25 +737,6 @@ func aiClassify(_ prompt: String, history: [AIMessage] = [], resolvedQuestRefere
 // answerable cases bypass semantic routing; a remote decision can correct the
 // operation inferred by the heuristic. Execution still requires a validated,
 // explicitly confirmed quest-only plan.
-#if ASCEND_LEGACY_ROUTING_TESTS
-// Historical router fixtures only. Not part of the shipped planner policy.
-func aiNeedsSemanticRouting(_ intent: AIIntent, prompt: String = "") -> Bool {
-  if case .read = intent, aiHistoricalPlanQuestion(prompt) { return false }
-  switch intent {
-  case .outOfScope, .capabilities, .read(.deletion): return false
-  case .read(.questCount), .read(.quests), .read(.skills), .read(.progress):
-    // The local read classifier also handles some compound negations. Only
-    // exact/simple queries can bypass the model; mixed requests need routing.
-    let words = Set(aiWords(prompt))
-    let simple = Set(["show", "list", "display", "which", "what", "quests", "quest", "skills", "my", "me", "all", "current",
-      "do", "i", "have", "how", "many", "count", "please", "is", "progress", "покажи", "покажите", "мои", "мой", "квест", "квесты", "квестов", "навыки", "навыков",
-      "у", "меня", "список", "какие", "какой", "сколько", "перечисли", "выведи", "посчитай", "все", "есть", "сейчас", "щас", "пожалуйста", "прогресс"])
-    return !words.isSubset(of: simple)
-  case .read, .write, .ambiguous: return true
-  }
-}
-
-#endif
 
 // Only a directly requested creation of a quest can override a classifier's
 // erroneous informational label. Never grant update/delete from a fallback.
@@ -774,55 +755,6 @@ func aiExplicitCreateRequest(_ prompt: String, history: [AIMessage]) -> Bool {
 
 // Invalid classification cannot authorize a mutation. For a known information
 // request the main model may still answer, with no tool in its request.
-#if ASCEND_LEGACY_ROUTING_TESTS
-// Historical router fixtures only. Not part of the shipped planner policy.
-func aiRoutingFailureFallback(_ local: AIIntent) -> AIIntent? {
-  switch local {
-  case .read(.profile): return .read(.profile)
-  case .read: return .read(nil)
-  case .capabilities, .outOfScope: return local
-  case .write, .ambiguous: return nil
-  }
-}
-
-// A failed semantic classification never grants a mutation. For a clear
-// in-app question that the heuristic did not classify, allow read-only
-// reasoning; for other unknown requests give a clarification instead of an
-// opaque classifier error. Explicit write failures still fail closed.
-func aiRecoverRoutingFailure(_ local: AIIntent, prompt: String, history: [AIMessage]) -> AIIntent? {
-  if let fallback = aiRoutingFailureFallback(local) { return fallback }
-  guard local == .ambiguous else { return nil }
-  let words = aiWords(prompt), tokens = Set(words)
-  let informational = ["какая", "какой", "какие", "сколько", "напомни", "напомните", "почему", "what", "which", "how", "why", "remind"].contains(words.first ?? "")
-  let mutation = !tokens.isDisjoint(with: ["удали", "убери", "создай", "добавь", "измени", "увеличь", "уменьши", "сделай", "delete", "remove", "create", "add", "change", "set", "update"])
-  let inApp = words.contains { aiQuestWord($0) || aiSkillWord($0) || ["глав", "chapter", "повторен", "сесси", "session", "обучен"].contains(where: $0.hasPrefix) }
-  let priorApp = history.suffix(12).contains { message in
-    message.localOnly != true && (message.questEvent != nil || aiWords(message.content).contains { aiQuestWord($0) || aiSkillWord($0) || $0 == "chapter" })
-  }
-  return informational && !mutation && (inApp || priorApp) ? .read(nil) : .ambiguous
-}
-
-func aiResolveDecisionRoute(_ decision: AISemanticDecision, prompt: String, history: [AIMessage]) -> AIIntent {
-  let route = aiResolveSemanticRoute(decision.label, prompt: prompt, history: history)
-  if aiExplicitCreateRequest(prompt, history: history) {
-    if case .read = route { return .write(.create) }
-    if case .write(let permissions) = route, permissions != .create { return .ambiguous }
-  }
-  // If the local reading is informational and the remote classifier attempts
-  // a mutation forbidden by explicit read-only language, keep tools disabled
-  // rather than forcing the user through an unrelated clarification.
-  if route == .ambiguous, case .read = aiClassify(prompt, history: history) {
-    let words = aiWords(prompt)
-    let readOnly = [["только", "объясни"], ["только", "покажи"], ["only", "explain"], ["only", "show"],
-      ["ничего", "не", "изменяй"], ["ничего", "не", "меняй"], ["read", "only"], ["do", "not", "change", "anything"]]
-    if readOnly.contains(where: { phrase in words.indices.contains { words[$0...].starts(with: phrase) } }) {
-      return .read(nil)
-    }
-  }
-  return route
-}
-
-#endif
 
 // A clear creation request with no plan must end in a real clarification,
 // not a misleading statement that the authorized tool cannot be used.
@@ -831,174 +763,6 @@ func aiCreateResponseNeedsRepair(_ text: String, prompt: String, history: [AIMes
     !text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
 }
 
-#if ASCEND_LEGACY_ROUTING_TESTS
-// Historical router fixtures only. Not part of the shipped planner policy.
-func aiResolveSemanticRoute(_ label: String, prompt: String, history: [AIMessage]) -> AIIntent {
-  let local = aiClassify(prompt, history: history)
-  if local == .outOfScope || local == .capabilities(.skillChanges) || aiHistoricalPlanQuestion(prompt) { return local }
-  let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-  switch normalized {
-  case "READ": return .read(nil)
-  case "PROFILE": return .read(.profile)
-  case "CAPABILITIES": return .capabilities(.overview)
-  case "SKILL_LIMIT": return .capabilities(.skillChanges)
-  case "OUT_OF_SCOPE": return .outOfScope
-  case "WRITE_CREATE", "WRITE_UPDATE", "WRITE_DELETE", "WRITE_CREATE_UPDATE", "WRITE_CREATE_DELETE", "WRITE_UPDATE_DELETE", "WRITE_CREATE_UPDATE_DELETE":
-    var result: AIQuestPermissions = []
-    if normalized.contains("CREATE") { result.insert(.create) }
-    if normalized.contains("UPDATE") { result.insert(.update) }
-    if normalized.contains("DELETE") { result.insert(.delete) }
-    // Never override a concrete local read/capability or a clear read-only
-    // request. This is intentionally narrower than guessing every verb.
-    if !aiNeedsSemanticRouting(local, prompt: prompt) { return .ambiguous }
-    let words = aiWords(prompt)
-    let readOnlyPhrases = [["ничего", "не", "изменяй"], ["ничего", "не", "меняй"],
-      ["do", "not", "change", "anything"], ["read", "only"],
-      ["только", "объясни"], ["только", "покажи"], ["only", "explain"], ["only", "show"]]
-    if readOnlyPhrases.contains(where: { phrase in words.indices.contains { words[$0...].starts(with: phrase) } }) {
-      return .ambiguous
-    }
-    if words.starts(with: ["что", "будет"]) || words.starts(with: ["what", "if"]) { return .ambiguous }
-    // An informational command coupled with a negative mutation clause is
-    // not authorization for a different mutation suggested by the classifier.
-    if case .read = local,
-       !Set(words).isDisjoint(with: ["не", "not", "never", "dont", "without", "без"]),
-       !Set(words).isDisjoint(with: ["покажи", "покажите", "перечисли", "объясни", "расскажи", "show", "list", "explain", "display"]) {
-      return .ambiguous
-    }
-
-    // A bare creation/deletion command has an unambiguous bounded operation.
-    // Do not widen these particular clear requests on a classifier mistake.
-    if aiGenericQuestCreation(prompt), result != .create { return .ambiguous }
-    let directDelete = [["delete", "all", "quests"], ["delete", "all", "my", "quests"], ["удали", "все", "квесты"], ["удалите", "все", "квесты"]]
-    if directDelete.contains(words), result != .delete { return .ambiguous }
-    var forbidden: AIQuestPermissions = []
-    for i in words.indices where ["не", "not", "never", "dont", "без", "without"].contains(words[i]) ||
-      (words[i] == "t" && i > 0 && words[i-1] == "don") {
-      guard i + 1 < words.count else { continue }
-      let verb = words[i+1]
-      // A restriction on the remaining fields/objects is not a prohibition
-      // of the requested operation on its selected target.
-      let nearby = words[max(0, i-2)..<min(words.count, i+4)]
-      if nearby.contains(where: { value in
-        ["остальн", "друг", "проч", "remaining", "other", "rest"].contains(where: value.hasPrefix) || value == "else"
-      }) { continue }
-      if ["удал", "убер", "архив", "очист", "delete", "remove", "archive"].contains(where: verb.hasPrefix) { forbidden.insert(.delete) }
-      if ["созда", "добав", "create", "add"].contains(where: verb.hasPrefix) { forbidden.insert(.create) }
-      if ["измен", "меня", "обнов", "переимен", "редактир", "увелич", "уменьш", "change", "edit", "update", "modify"].contains(where: verb.hasPrefix) { forbidden.insert(.update) }
-    }
-    // An explicit positive operation can coexist with a restriction on other
-    // objects of the same kind ("edit A, do not edit the others"). Target
-    // scope validation and confirmation enforce the object boundaries.
-    if case .write(let positive) = local { forbidden.subtract(positive) }
-    guard forbidden.isDisjoint(with: result) else { return .ambiguous }
-    return .write(result)
-  default: return .ambiguous
-  }
-}
-
-// The classifier identifies the target set separately from plan generation.
-// A planner must not silently omit a bulk target or add unrelated mutations.
-struct AIQuestScope: Decodable, Equatable, Sendable {
-  let kind: String
-  let skill_id: String?
-  let ids: [String]?
-
-  var validShape: Bool {
-    switch kind {
-    case "all", "planner": return skill_id == nil && ids == nil
-    case "skill": return skill_id.map { !$0.isEmpty } == true && ids == nil
-    case "ids": return skill_id == nil && ids.map { (1...500).contains($0.count) && Set($0).count == $0.count && $0.allSatisfy { !$0.isEmpty } } == true
-    default: return false
-    }
-  }
-
-  func targets(in state: GameState) throws -> Set<String>? {
-    let known = Set(state.quests.map(\.id))
-    switch kind {
-    case "all":
-      guard skill_id == nil, ids == nil else { throw AIProblem("Invalid AI response.") }
-      return known
-    case "skill":
-      guard let skill_id, ids == nil, state.skills.contains(where: { $0.id == skill_id }) else { throw AIProblem("Invalid AI response.") }
-      return Set(state.quests.filter { $0.skill_id == skill_id }.map(\.id))
-    case "ids":
-      guard skill_id == nil, let ids, (1...500).contains(ids.count), Set(ids).count == ids.count, Set(ids).isSubset(of: known) else { throw AIProblem("Invalid AI response.") }
-      return Set(ids)
-    case "planner":
-      guard skill_id == nil, ids == nil else { throw AIProblem("Invalid AI response.") }
-      return nil
-    default: throw AIProblem("Invalid AI response.")
-    }
-  }
-}
-
-// Public Responses API structured-output contract. Optional fields are
-// represented as required nullable properties to satisfy strict JSON Schema.
-func aiRoutingResponseFormat() -> [String: Any] {
-  let labels = ["READ", "PROFILE", "CAPABILITIES", "SKILL_LIMIT", "OUT_OF_SCOPE", "AMBIGUOUS", "WRITE_CREATE", "WRITE_UPDATE", "WRITE_DELETE", "WRITE_CREATE_UPDATE", "WRITE_CREATE_DELETE", "WRITE_UPDATE_DELETE", "WRITE_CREATE_UPDATE_DELETE"]
-  let nullableString: [String: Any] = ["type": ["string", "null"]]
-  func object(_ properties: [String: Any]) -> [String: Any] {
-    ["type": "object", "properties": properties, "required": properties.keys.sorted(), "additionalProperties": false]
-  }
-  let scope: [String: Any] = ["anyOf": [object([
-    "kind": ["type": "string", "enum": ["all", "skill", "ids", "planner"]],
-    "skill_id": nullableString,
-    "ids": ["type": ["array", "null"], "items": ["type": "string"]]
-  ]), ["type": "null"]]]
-  return ["type": "json_schema", "name": "ascend_intent", "strict": true,
-    "schema": object(["label": ["type": "string", "enum": labels], "updates": scope, "deletes": scope,
-      "dialogue_hint": nullableString, "dialogue_memory": nullableString, "clarification": nullableString])]
-}
-
-struct AISemanticDecision: Decodable, Equatable, Sendable {
-  let label: String
-  let updates: AIQuestScope?
-  let deletes: AIQuestScope?
-  // Historical reference/constraint hints, never authorization or current state.
-  let dialogue_hint: String?
-  let dialogue_memory: String?
-  let clarification: String?
-
-  static func decode(_ text: String) throws -> Self {
-    var clean = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\r\n", with: "\n")
-    // Accept a single fenced JSON object, not surrounding prose.
-    if clean.hasPrefix("```json\n"), clean.hasSuffix("\n```") { clean = String(clean.dropFirst(8).dropLast(4)) }
-    else if clean.hasPrefix("```\n"), clean.hasSuffix("\n```") { clean = String(clean.dropFirst(4).dropLast(4)) }
-    guard clean.utf8.count <= 40_000,
-          let result = try? JSONDecoder().decode(Self.self, from: Data(clean.utf8)),
-          ["READ", "PROFILE", "CAPABILITIES", "SKILL_LIMIT", "OUT_OF_SCOPE", "AMBIGUOUS", "WRITE_CREATE", "WRITE_UPDATE", "WRITE_DELETE", "WRITE_CREATE_UPDATE", "WRITE_CREATE_DELETE", "WRITE_UPDATE_DELETE", "WRITE_CREATE_UPDATE_DELETE"].contains(result.label),
-          (result.dialogue_hint?.utf8.count ?? 0) <= 2_000,
-          (result.dialogue_memory?.utf8.count ?? 0) <= 4_000,
-          (result.clarification?.utf8.count ?? 0) <= 1_000,
-          (result.updates != nil) == result.label.contains("UPDATE"),
-          (result.deletes != nil) == result.label.contains("DELETE"),
-          [result.updates, result.deletes].compactMap({ $0 }).allSatisfy(\.validShape) else {
-      throw AIProblem("Could not understand the request. No changes were made.", diagnostic: "INTENT_DECISION")
-    }
-    return result
-  }
-
-  func scope(in state: GameState, prompt: String, permissions: AIQuestPermissions) throws -> AIResolvedQuestScope {
-    var updateIDs = try updates?.targets(in: state)
-    var deleteIDs = try deletes?.targets(in: state)
-    // Independently verify clearly named exhaustive targets. Never widen a
-    // classifier's explicit selected subset; reject disagreement instead.
-    if let explicit = aiExplicitWholeQuestSet(prompt, state: state) {
-      if permissions == .update {
-        if let updateIDs, updateIDs != explicit { throw AIProblem("The plan does not cover the requested quest set.") }
-        updateIDs = explicit
-      }
-      if permissions == .delete {
-        if let deleteIDs, deleteIDs != explicit { throw AIProblem("The plan does not cover the requested quest set.") }
-        deleteIDs = explicit
-      }
-    }
-    return AIResolvedQuestScope(updateIDs: updateIDs, deleteIDs: deleteIDs)
-  }
-}
-
-#endif
 
 struct AIResolvedQuestScope: Sendable {
   let updateIDs: Set<String>?

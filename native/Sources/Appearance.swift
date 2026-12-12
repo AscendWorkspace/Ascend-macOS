@@ -275,12 +275,13 @@ struct ScreenLayout<Content: View>: View {
 /// Full-height pages use the same scrolling root as Analytics and Balance,
 /// so the window toolbar keeps one scroll-edge treatment instead of a solid bar.
 struct PageFrame<Content: View>: View {
+  var showsIndicators = true
   @ViewBuilder let content: () -> Content
   @ViewBuilder var body: some View {
     if #available(macOS 14, *) {
-      WorkspaceScrollView { content().containerRelativeFrame(.vertical, alignment: .top) }
+      WorkspaceScrollView(.vertical, showsIndicators: showsIndicators) { content().containerRelativeFrame(.vertical, alignment: .top) }
     } else {
-      WorkspaceScrollView { content().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top) }
+      WorkspaceScrollView(.vertical, showsIndicators: showsIndicators) { content().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top) }
     }
   }
 }
@@ -424,9 +425,9 @@ struct EmptyState: View {
 }
 
 enum WorkspaceHeaderLayout {
-  static let sidebarInset: CGFloat = 8
+  static let sidebarInset = WorkspaceWindowSizing.sidebarInset
   static let controlSize: CGFloat = 40
-  static let sideInset: CGFloat = 12
+  static let sideInset = WorkspaceWindowSizing.sideInset
   static let topInset: CGFloat = 8
   static let bottomInset: CGFloat = 10
 }

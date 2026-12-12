@@ -63,14 +63,9 @@ private let englishNames = [
 ]
 
 private let engineTranslations: [String: String] = [
-  "Дата раньше последней версии рутины. Восстановите дату перед редактированием": "The date is earlier than the latest routine version. Restore the date before editing.",
   "Данные изменились. Обновите предпросмотр CSV перед импортом": "Data changed. Refresh the CSV preview before importing.",
   "Тип, бонус и зависимости исполненного квеста менять нельзя": "The type, bonus and dependencies of an executed quest cannot be changed.",
   "Достигнут предел мастерства": "The mastery limit has been reached.",
-
-  "Укажите от 1 до 12 уникальных пунктов рутины длиной до 100 символов": "Enter 1–12 unique routine items, up to 100 characters each.",
-  "Можно отмечать рутину только за сегодняшний день": "Routine checks can only be changed for today. The day may have changed; try again.",
-  "Пункт сегодняшней рутины не найден": "This item is not in today's routine.",
 
   "В строгой сессии можно сохранить только подтверждённое таймером время": "Strict sessions can save only time confirmed by the timer.",
   "В строгом режиме время засчитывается только запущенной сессией":
@@ -191,7 +186,6 @@ private let engineTranslations: [String: String] = [
 ]
 
 private let engineFragments = [
-  "Рутина обновлена с ": "Routine updated from ",
   "Привычный объём:": "Typical practice:", "мин, доступно:": "min; available:",
   "мин. Правило планирования, не медицинская оценка.":
     "min. A planning estimate, not a medical measurement.",
