@@ -1,20 +1,29 @@
 # CI and release builds
 
-Run `./scripts/run-ci.sh all` on an Apple Silicon Mac. Individual groups are `rust`, `build`, `swift`, `integration`, and `stability`. Local groups run sequentially; GitHub jobs use isolated checkouts. The aggregate `macOS app` check includes Rust, MSRV, build, Swift, integration and stability results.
+The public client workflow checks version metadata, build metadata tests and Swift tests without fetching private code. Run full local integration on Apple Silicon with Xcode 27.2 and the independent engine checkout in a sibling directory or at `ASCEND_ENGINE_DIR`. The engine pins Rust 1.100.1 and tests MSRV 1.90.0. The Mac deployment target is 13.0.
 
-Rust is pinned to 1.100.1 in `rust-toolchain.toml`; CI also tests the declared MSRV with `cargo +1.90.0 test --workspace --locked`. GitHub Actions use full upstream commit IDs. macOS jobs select the `xcode-27` Apple Silicon runner and explicitly set `DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer`. The [Xcode 27 runner inventory](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md) lists that installation; the [macOS 26 image](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md) carries Xcode 26. If the selected Xcode installation is unavailable, the job fails instead of silently selecting another SDK. The deployment target remains macOS 13.0. The archive's earlier validation notes report Xcode 27.2 (27B52), Swift 6.4.2 and arm64; those results were not repeated during the current Linux audit. Hosted execution and macOS 13 runtime acceptance remain separate checks.
+```sh
+python3 scripts/check-version.py
+./scripts/run-ci.sh swift
+./scripts/run-ci.sh integration
+./scripts/run-ci.sh stability
+./native/tests/run-ai-portable.sh
+./scripts/build-app.sh
+python3 scripts/verify-artifact.py dist/ASCEND.app
+python3 scripts/verify-privacy.py dist/ASCEND.app
+./scripts/package-release.sh
+```
 
-CMake and optional ccache come from the runner; their actual versions are recorded in the build manifest, and compiler/SDK/tool versions participate in the Whisper cache key. These tools and runner image updates remain controlled but mutable inputs; bit-for-bit reproducibility is not claimed. The pinned Whisper commit, checkout verification, patch restoration, Cargo.lock and `--locked` are retained.
+The aggregate `./scripts/run-ci.sh all` also includes Rust and build checks. The build fixture scripts create disposable Git histories. See the [P0 test record](future%20architecture/docs/architecture/P0-verification.md) for what ran locally. For isolated startup use `dist/ASCEND.app/Contents/MacOS/ASCEND --isolated-ui-test --data-dir <private-test-directory>`. This skips account credentials, legacy chat migration and model loading. Use synthetic profiles only.
 
-`assets/Version.json` defines the product release, bundle version, build and IPC protocol. `scripts/check-version.py` checks the plist against it. Rust's independent engine version stays 0.10.1. `ascend-engine --version` reports all identities without opening a profile. Builds embed `BuildManifest.json`; the Rust version comes from the same system or project-local toolchain selected by `scripts/cargo.sh`. Untracked source files mark the build dirty. `scripts/verify-artifact.py <app>` checks the executable, plist, helper and manifest, and rejects dirty sources when verifying a GitHub commit. `python3 scripts/test-build-metadata.py` exercises these rules offline with isolated fake toolchains and temporary app bundles. The app rejects an incompatible reported IPC protocol.
+## Database recovery
 
-The release workflow verifies the exact product version against the tag and creates a **draft**. Beta tags remain explicitly ad-hoc signed and not notarized. Stable tags require the protected `release` environment and these secrets:
+Back up the profile before upgrading. Engine 0.12.0 preserves IPC 2 and profile JSON v1. It writes a separate pre-v2-UUID.sqlite3 file and SHA-256 digest in the profile directory before changing SQLite v1 to v2. Both the database and copies contain sensitive information. If opening fails, preserve the complete directory including WAL and SHM. Stop all writers. Compare the backup with the adjacent .sha256 using shasum -a 256. Restore a verified copy as ascend.sqlite3 in a new private directory without sidecars. Verify integrity and compare XP, sessions, journal and dependencies before switching. An old binary needs a v1 copy. Export later edits first whenever possible, as the recovery copy predates them.
 
-- `DEVELOPER_ID_P12_BASE64`, `DEVELOPER_ID_P12_PASSWORD`, `DEVELOPER_ID_IDENTITY` (a Developer ID Application identity).
-- `NOTARY_APPLE_ID`, `APPLE_TEAM_ID`, `NOTARY_PASSWORD` (app-specific password).
+## Distribution
 
-Stable packaging requires `ASCEND_RELEASE_MODE=stable`, `ASCEND_CODESIGN_IDENTITY` and `ASCEND_NOTARY_PROFILE`. The workflow creates a temporary keychain, signs nested executables/helper before the outer app with hardened runtime and timestamps, then deletes signing material. `package-release.sh` notarizes and staples the app, packages it, notarizes/staples the DMG, verifies the extracted ZIP, signatures, Gatekeeper assessment, manifest, architecture and checksums before replacing deliverables. No publication is automatic; the release remains a draft. Missing credentials or rejection fail the job. Local development builds remain available without Developer ID.
+Development packages are for local testing. For a beta, the owner must first record a real reviewed engine commit in assets/EngineRevision and commit the client changes. Both trees must be clean. Set `ASCEND_RELEASE_MODE=beta` for both build and packaging. Obtain the distribution and privacy decisions separately. A development signature cannot demonstrate public Gatekeeper acceptance.
 
-Before stable distribution, perform a clean quarantined download/install and upgrade on minimum/current supported macOS, verify permissions and notification helper identity, and complete the runtime matrix in the beta implementation report. No real notarization or stable release was performed during this change.
+Stable also requires `ASCEND_RELEASE_MODE=stable`, a Developer ID Application identity in `ASCEND_CODESIGN_IDENTITY` and `ASCEND_NOTARY_PROFILE`. Review the version and release mode together. The stable packaging path signs and checks nested binaries, notarizes and staples the app and DMG, verifies the ZIP and checks Gatekeeper. Never publish from a failed gate. Test a quarantined install and an upgrade on minimum and current macOS, including permission denial and notifications.
 
-For an isolated native UI check, use `ASCEND.app/Contents/MacOS/ASCEND --isolated-ui-test --data-dir <temporary-directory>`. This skips account credential reads, legacy chat migration and AI model loading. Supply `-appearance light` or `-appearance dark` as launch arguments to inspect themes without changing the saved preference. Only synthetic profiles should be used.
+Check dist/manifest.json against the embedded BuildManifest.json, the two source revisions, privacy manifest, engine and SBOM. Publish only verified files to the official website using the separate site's README. Keep versioned files immutable. Change latest only after downloading and verifying the versioned DMG. No binary upload runs in public CI.

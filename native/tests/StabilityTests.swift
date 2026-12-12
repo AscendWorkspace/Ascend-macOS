@@ -421,6 +421,22 @@ private final class WeakReference<T: AnyObject> {
       require(ProcessInfo.processInfo.systemUptime - started < 8, "Unbounded pipe wait: \(mode)")
       engine.shutdown()
     }
+    mark("reload after lost reply")
+    let restartLog = directory.appendingPathComponent("restart.jsonl")
+    let recovering = Store(engine: try EngineProcess(executableURL: python,
+      arguments: [fixture, "exit_after_write", restartLog.path]), startMonitoring: false)
+    for _ in 0..<500 where recovering.busy { try await Task.sleep(nanoseconds: 10_000_000) }
+    recovering.send("journal", ["text": "Once"])
+    for _ in 0..<500 {
+      if recovering.error != nil && !recovering.engineUnavailable && !recovering.busy { break }
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    let frames = try String(contentsOf: restartLog, encoding: .utf8).split(separator: "\n").map {
+      (try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["command"] as? String
+    }
+    require(!recovering.engineUnavailable && frames == ["load", "journal", "load"],
+            "A lost reply must reload without resubmitting the write")
+    recovering.shutdown()
     mark("healthy")
     let healthy = try EngineProcess(executableURL: python, arguments: [fixture, "slow", "-"])
     if case .failure = await request(healthy, ["command": "settings", "value": Double.nan]) {} else {

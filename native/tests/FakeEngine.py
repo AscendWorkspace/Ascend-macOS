@@ -30,6 +30,10 @@ if mode == 'blocked_write':
     time.sleep(60)
 for line in sys.stdin:
     command = json.loads(line)
+    if mode == 'exit_after_write' and command['command'] != 'load':
+        with open(log, 'a') as output:
+            output.write(json.dumps(command) + '\n')
+        sys.exit(0)
     if mode == 'hang' or (mode == 'hang_after_load' and command['command'] != 'load'):
         time.sleep(60)
     if mode == 'partial':

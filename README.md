@@ -59,7 +59,7 @@ Ascend supports English and Russian and uses native SwiftUI and AppKit interface
 
 **Requirements:** macOS 13 Ventura or later, Apple Silicon (arm64).
 
-1. Open the official Ascend website (download URL to be added when published).
+1. Check the [official Ascend website](https://ascendapps.tech/) for availability. Continue only when a verified download is listed.
 2. Download `Ascend-macOS-arm64.dmg`.
 3. Open the disk image and drag `ASCEND.app` into Applications.
 4. Launch Ascend.
@@ -82,7 +82,7 @@ cd Ascend-macOS
 ./scripts/run.sh
 ```
 
-Set `ASCEND_ENGINE_DIR` if the private checkout is elsewhere. The build compiles the helper into `target/release/ascend-engine` and embeds it inside `ASCEND.app`. No submodule, private repository URL, or credentials are required in the public repository. Existing macOS profiles keep their original Application Support path. Engine 0.11.0 uses IPC protocol 2 (independent engine metadata); update the client and bundled engine together.
+Set `ASCEND_ENGINE_DIR` if the private checkout is elsewhere. The build compiles the helper into `target/release/ascend-engine` and embeds it inside `ASCEND.app`. No submodule, private repository URL, or credentials are required in the public repository. Existing macOS profiles keep their original Application Support path. The 0.9.0-beta.1 development build (bundle 0.9.0, build 34) uses Engine 0.12.0 and IPC protocol 2. The first open upgrades SQLite v1 to v2 and saves a recovery copy. Back up your profile before upgrading. See [build checks and recovery](docs/ci.md).
 
 If Rust is not installed, run `./scripts/setup.sh` to prepare a local toolchain. The build downloads and compiles the bundled Whisper engine. `./scripts/build-app.sh` builds `dist/ASCEND.app` without launching it.
 
@@ -93,14 +93,10 @@ If Rust is not installed, run `./scripts/setup.sh` to prepare a local toolchain.
 ./scripts/run-ci.sh all
 ```
 
-For a website release, commit clean source in both repositories and record the selected private engine revision in `assets/EngineRevision` (a commit hash, not a URL):
+Before packaging a website release, the maintainer records the reviewed private engine commit in `assets/EngineRevision` and commits the client changes. Both checkouts must be clean. For the current beta candidate, follow the [distribution checklist](docs/ci.md) and run the following in a release environment.
 
 ```sh
-git -C "$(./scripts/engine-path.sh)" rev-parse HEAD > assets/EngineRevision
-git add assets/EngineRevision
-git commit -m "build: pin engine revision"
-export ASCEND_RELEASE_MODE=stable
-# Set ASCEND_CODESIGN_IDENTITY and ASCEND_NOTARY_PROFILE first.
+export ASCEND_RELEASE_MODE=beta
 ./scripts/run-ci.sh all
 ./scripts/package-release.sh
 ```

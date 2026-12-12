@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
 import plistlib
@@ -23,6 +24,10 @@ require(plist['ASCENDProductVersion'] == manifest['product_version'], 'Product v
 helper = plistlib.loads((app/'Contents/Helpers/ASCEND Notifications.app/Contents/Info.plist').read_bytes())
 require(helper['CFBundleVersion'] == manifest['build'], 'Helper build mismatch')
 require(helper['CFBundleShortVersionString'] == manifest['bundle_version'], 'Helper version mismatch')
+resources = app / 'Contents/Resources'
+for name, key in [('PrivacyInfo.xcprivacy', 'privacy_sha256'), ('ThirdPartyLicenses/sbom.cdx.json', 'sbom_sha256')]:
+    if key in manifest or os.environ.get('ASCEND_RELEASE_MODE') in ('beta', 'stable'):
+        require(manifest.get(key) == hashlib.sha256((resources / name).read_bytes()).hexdigest(), 'Resource mismatch: ' + name)
 if os.environ.get('GITHUB_SHA'):
     require(manifest['source_commit'] == os.environ['GITHUB_SHA'], 'Source commit mismatch')
 if os.environ.get('GITHUB_SHA') or os.environ.get('ASCEND_RELEASE_MODE') in ('stable', 'beta'):

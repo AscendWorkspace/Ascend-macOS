@@ -34,12 +34,25 @@ swiftc -O -warnings-as-errors -swift-version 5 -parse-as-library -module-cache-p
 cp target/ASCEND-Notifications "$ASCEND_SENDER/Contents/MacOS/.ASCEND-Notifications.$$.tmp"
 mv -f "$ASCEND_SENDER/Contents/MacOS/.ASCEND-Notifications.$$.tmp" "$ASCEND_SENDER/Contents/MacOS/ASCEND-Notifications"
 cp "$ASCEND_APP/Contents/Resources/$ASCEND_ICON" "$ASCEND_SENDER/Contents/Resources/"
+cp assets/NotificationSender.xcprivacy "$ASCEND_SENDER/Contents/Resources/PrivacyInfo.xcprivacy"
 cp assets/NotificationSender.plist "$ASCEND_SENDER/Contents/Info.plist"
 for version_key in CFBundleShortVersionString CFBundleVersion; do
     version_value=$(/usr/libexec/PlistBuddy -c "Print :$version_key" assets/Info.plist)
     /usr/libexec/PlistBuddy -c "Add :$version_key string $version_value" "$ASCEND_SENDER/Contents/Info.plist"
 done
 ./scripts/build-whisper.sh "$ASCEND_APP"
+RESOURCES="$ASCEND_APP/Contents/Resources"
+cp assets/PrivacyInfo.xcprivacy "$RESOURCES/"
+cp LICENSE COPYRIGHT "$RESOURCES/ThirdPartyLicenses/"
+ENGINE_DIR=$(./scripts/engine-path.sh)
+(
+    if ! command -v cargo >/dev/null 2>&1; then
+        TOOLCHAIN=${ASCEND_TOOLCHAIN_DIR:-"$ASCEND_ROOT/.toolchain"}
+        export CARGO_HOME="$TOOLCHAIN/cargo" RUSTUP_HOME="$TOOLCHAIN/rustup"
+        export PATH="$CARGO_HOME/bin:$PATH"
+    fi
+    python3 "$ENGINE_DIR/scripts/inventory.py" "$RESOURCES/ThirdPartyLicenses" --bridge
+)
 python3 scripts/build-manifest.py "$ASCEND_APP"
 ASCEND_SIGNING_IDENTITY=${ASCEND_CODESIGN_IDENTITY:--}
 sign() {
@@ -56,4 +69,5 @@ sign "$ASCEND_APP/Contents/MacOS/ascend-engine"
 sign "$ASCEND_SENDER"
 sign "$ASCEND_APP" --entitlements "$ASCEND_ROOT/assets/ASCEND.entitlements"
 codesign --verify --deep --strict "$ASCEND_APP"
+python3 scripts/verify-privacy.py "$ASCEND_APP"
 echo "Готово: $ASCEND_APP"
