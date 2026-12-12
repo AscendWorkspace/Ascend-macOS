@@ -1,5 +1,8 @@
 # 03. Rust core, local runtime и FFI
 
+**Состояние выделения runtime.** Rust workspace и его контрактные тесты вынесены в отдельный `ascend-engine`. `LocalEngine::open(path)` / `execute_legacy_json(bytes)` / `close()` работают через owner thread с bounded queue; CLI `ascend-bridge` использует тот же API. Путь профиля выбирает хост. Версии приложения и движка независимы; JSONL сохраняет команды и схему состояния; protocol v2 отражает несовместимое изменение metadata и обязательный путь профиля. SQLite schema не меняется. Публичный macOS-клиент собирается с отдельным checkout движка (`ASCEND_ENGINE_DIR`), без submodule. FFI, XCFramework, новый серверный протокол, outbox и синхронизация ещё не реализованы.
+
+
 Сохранить `GameState`, `engine.rs` правила квестов, `mechanics.rs`, `xp.rs`, `discipline.rs`, `balance.rs`, `character.rs` и `planner::recommend/propose/history`. Сначала characterization tests для существующих поведений, затем извлечь `Engine` из `bridge/src/main.rs` в `ascend-runtime`. Не переносить `Command::Export/PreviewImport` в сетевой API. Runtime владеет Repository и state одним writer thread, каналы команд bounded, возврат typed error/receipt. Путь базы передаёт native app; в iOS Application Support, не bundle или произвольный путь из network.
 
 ```mermaid

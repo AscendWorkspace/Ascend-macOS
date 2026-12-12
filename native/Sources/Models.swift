@@ -457,10 +457,8 @@ struct TimerSnapshot: Decodable {
   var active: ActiveSession?
 }
 struct EngineMetadata: Decodable {
-  var product_version: String
   var engine_version: String
   var protocol_version: Int
-  var build: String
 }
 struct Response: Decodable {
   var metadata: EngineMetadata?

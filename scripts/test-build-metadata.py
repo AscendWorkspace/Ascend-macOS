@@ -15,7 +15,7 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parent
 IDENTITY = {
     'product_version': '0.8.0-beta.2', 'bundle_version': '0.8.0',
-    'build': '33', 'protocol_version': 1, 'engine_version': '0.10.1',
+    'build': '33', 'protocol_version': 2, 'engine_version': '0.11.0',
 }
 
 
@@ -30,7 +30,7 @@ class BuildMetadataTests(unittest.TestCase):
         self.manifest = self.app / 'Contents/Resources/BuildManifest.json'
         self.manifest.parent.mkdir(parents=True)
         self.env = os.environ.copy()
-        for key in ('ASCEND_TOOLCHAIN_DIR', 'CARGO_HOME', 'RUSTUP_HOME', 'GITHUB_SHA'):
+        for key in ('ASCEND_TOOLCHAIN_DIR', 'CARGO_HOME', 'RUSTUP_HOME', 'GITHUB_SHA', 'ASCEND_ENGINE_DIR', 'ASCEND_RELEASE_MODE'):
             self.env.pop(key, None)
         # No system Rust may mask the local-toolchain regression.
         self.env['PATH'] = str(self.bin)
@@ -40,7 +40,17 @@ class BuildMetadataTests(unittest.TestCase):
         (self.root / 'scripts').mkdir()
         for name in ('build-manifest.py', 'verify-artifact.py'):
             shutil.copyfile(SCRIPTS / name, self.root / 'scripts' / name)
-        (self.root / 'Cargo.lock').write_text('# isolated lock fixture\n')
+        (self.root / 'assets').mkdir()
+        (self.root / 'assets/Version.json').write_text(json.dumps({k: v for k, v in IDENTITY.items() if k != 'engine_version'}))
+        self.engine_temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.engine_temp.cleanup)
+        self.engine_root = Path(self.engine_temp.name).resolve() / 'ascend-engine'
+        self.env['ASCEND_ENGINE_DIR'] = str(self.engine_root)
+        self.engine_root.mkdir()
+        (self.engine_root / 'Cargo.lock').write_text('# isolated lock fixture\n')
+        self.git(self.engine_root, 'init', '-q')
+        self.git(self.engine_root, 'add', '.')
+        self.git(self.engine_root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'engine fixture')
         (self.root / '.gitignore').write_text(
             '/bin/\n/.toolchain/\n/custom-toolchain/\n/target/\n/ASCEND.app/\n')
         self.git(self.root, 'init', '-q')
@@ -52,7 +62,7 @@ class BuildMetadataTests(unittest.TestCase):
         self.git(whisper, 'init', '-q')
         self.git(whisper, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                  'commit', '--allow-empty', '-qm', 'fixture')
-        engine = "printf '%s\\n' " + shlex.quote(json.dumps(IDENTITY))
+        engine = "printf '%s\\n' " + shlex.quote(json.dumps({k: IDENTITY[k] for k in ('engine_version', 'protocol_version')}))
         self.executable(self.root / 'target/release/ascend-engine', engine)
         self.executable(self.app / 'Contents/MacOS/ascend-engine', engine)
         info = {
@@ -94,6 +104,9 @@ class BuildMetadataTests(unittest.TestCase):
         manifest = self.build()
         self.assertEqual(manifest['rust'], 'rustc isolated-local')
         self.assertFalse(manifest['source_dirty'])
+        self.assertFalse(manifest['engine_source_dirty'])
+        self.assertEqual(manifest['engine_source_commit'], self.git(self.engine_root, 'rev-parse', 'HEAD'))
+        self.assertEqual(manifest['product_version'], IDENTITY['product_version'])
 
     def test_custom_local_toolchain_directory(self):
         toolchain = self.root / 'custom-toolchain'
@@ -113,6 +126,30 @@ class BuildMetadataTests(unittest.TestCase):
         source.parent.mkdir(parents=True)
         source.write_text('// Included by the native build glob.\n')
         self.assertTrue(self.build()['source_dirty'])
+
+    def test_untracked_engine_source_marks_manifest_dirty(self):
+        self.executable(self.bin / 'cargo', 'exit 0')
+        self.executable(self.bin / 'rustc', "printf '%s\\n' 'rustc isolated-system'")
+        (self.engine_root / 'untracked.rs').write_text('// engine source')
+        manifest = self.build()
+        self.assertTrue(manifest['engine_source_dirty'])
+        self.assertFalse(manifest['source_dirty'])
+
+    def test_release_requires_pinned_clean_engine(self):
+        self.executable(self.bin / 'cargo', 'exit 0')
+        self.executable(self.bin / 'rustc', "printf '%s\\n' 'rustc isolated-system'")
+        self.env['ASCEND_RELEASE_MODE'] = 'beta'
+        def attempt():
+            return subprocess.run([sys.executable, self.root / 'scripts/build-manifest.py', self.app],
+                                  env=self.env, cwd=self.root, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(attempt().returncode, 0)
+        pin = self.root / 'assets/EngineRevision'
+        pin.write_text(self.git(self.engine_root, 'rev-parse', 'HEAD') + '\n')
+        self.git(self.root, 'add', 'assets/EngineRevision')
+        self.git(self.root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'pin')
+        self.assertEqual(attempt().returncode, 0)
+        (self.engine_root / 'untracked.rs').write_text('// dirty')
+        self.assertNotEqual(attempt().returncode, 0)
 
     def test_commit_verification_rejects_dirty_artifact(self):
         self.executable(self.bin / 'cargo', "exit 0")

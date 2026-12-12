@@ -49,7 +49,7 @@ for line in sys.stdin:
         with open(log, 'a') as output:
             output.write(json.dumps(command) + '\n')
     try:
-        print(json.dumps({'ok': True, 'metadata': {'product_version': '0.8.0-beta.2', 'engine_version': '0.10.1', 'protocol_version': 1, 'build': '33'}, 'timer': {'active': None}}), flush=True)
+        print(json.dumps({'ok': True, 'metadata': {'engine_version': '0.11.0', 'protocol_version': 2}, 'timer': {'active': None}}), flush=True)
     except BrokenPipeError:
         try:
             sys.stdout.close()

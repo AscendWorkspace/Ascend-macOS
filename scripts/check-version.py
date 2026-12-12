@@ -12,6 +12,6 @@ require(plist['CFBundleShortVersionString'] == version['bundle_version'], 'Bundl
 require(plist['CFBundleVersion'] == version['build'], 'Build number mismatch')
 require(plist['ASCENDProductVersion'] == version['product_version'], 'Product version mismatch')
 require(version['product_version'].split('-')[0] == version['bundle_version'], 'Release base version mismatch')
-require(version['protocol_version'] == 1, 'IPC version mismatch')
+require(version['protocol_version'] == 2, 'IPC version mismatch')
 require(plist['LSMinimumSystemVersion'] == '13.0', 'Minimum OS changed')
 print('Product, build and IPC identities verified; engine version is independently maintained.')

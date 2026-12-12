@@ -45,6 +45,11 @@ final class EngineProcess: @unchecked Sendable {
         process.arguments = ["--data-dir", args[i + 1]]
       } else if args.contains("--demo") {
         process.arguments = ["--data-dir", NSTemporaryDirectory() + "ASCEND-demo"]
+      } else {
+        let support = try FileManager.default.url(
+          for: .applicationSupportDirectory, in: .userDomainMask,
+          appropriateFor: nil, create: true)
+        process.arguments = ["--data-dir", support.appendingPathComponent("ASCEND", isDirectory: true).path]
       }
     }
     process.standardInput = input

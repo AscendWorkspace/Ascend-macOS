@@ -1,7 +1,9 @@
 #!/bin/sh
 set -eu
 ASCEND_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-cd "$ASCEND_ROOT"
+ENGINE_DIR=$("$ASCEND_ROOT/scripts/engine-path.sh")
+cd "$ENGINE_DIR"
+export CARGO_TARGET_DIR="$ASCEND_ROOT/target"
 if command -v cargo >/dev/null 2>&1; then
     exec cargo "$@"
 fi

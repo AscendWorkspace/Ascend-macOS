@@ -5,6 +5,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 MODE=${ASCEND_RELEASE_MODE:-development}
 case "${GITHUB_REF_NAME:-}" in v*-*) ;; v*) MODE=stable ;; esac
+export ASCEND_RELEASE_MODE="$MODE"
 ./scripts/release-gate.sh "$MODE"
 DIST="$ROOT/dist"
 APP="$DIST/ASCEND.app"
@@ -14,6 +15,7 @@ if [ ! -d "$APP" ]; then
     echo 'Build ASCEND.app first: ./scripts/build-app.sh' >&2
     exit 1
 fi
+python3 scripts/verify-artifact.py "$APP"
 plutil -lint "$APP/Contents/Info.plist"
 codesign --verify --deep --strict "$APP"
 for binary in "$APP/Contents/MacOS/ASCEND" "$APP/Contents/MacOS/ascend-engine" "$APP/Contents/MacOS/whisper-cli" "$APP/Contents/Helpers/ASCEND Notifications.app/Contents/MacOS/ASCEND-Notifications"; do

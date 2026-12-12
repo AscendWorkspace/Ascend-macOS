@@ -5,7 +5,7 @@
 | Приоритет | Этап и готовность | Компоненты, риск и откат |
 |---|---|---|
 | P0 | Зафиксировать fixtures старых JSON, schema version и инварианты. Пройти Rust и integration CI | core, storage, bridge. Риск незамеченного legacy поля. Откат не меняет runtime |
-| P0 | Извлечь runtime из bridge, ввести Clock и типизированный command envelope. Действующий macOS процесс работает через adapter | ascend-runtime, bridge, EngineProcess. Строковый JSON сохраняется. Откат — старый bridge |
+| P0 | Runtime извлечён из bridge, использует Clock, LocalEngine и отдельный приватный workspace. Действующий macOS процесс работает через JSONL adapter; новый envelope и FFI остаются следующими этапами | ascend-runtime, bridge, EngineProcess. Строковый JSON сохраняется. Откат — старый bridge |
 | P0 | Добавить SQLite v2 `cloud_base`, `outbox`, `sync_state`, экспорт статуса pending. Миграция транзакционная, v1 backup сохраняется | storage. Риск WAL/partial migration. Открывать v2 только после backup и migration test |
 | P0 | Создать `ascend-protocol`, контрактные fixtures и server skeleton с health/readiness | protocol, server, Compose. Платежи и production не требуются |
 | P1 | XCFramework для device/simulator и iOS shell. Реализовать Сегодня, Skills, Quests, Session, Journal local-only | ffi, apps/ios. macOS остаётся рабочим. Отдельный archive на физическом устройстве |

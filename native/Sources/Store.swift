@@ -208,7 +208,7 @@ import UniformTypeIdentifiers
         for item in abandoned { item.result?(error.localizedDescription, nil) }
       case .success(let response):
         if response.ok { self.backupWarning = response.backup_warning }
-        if (operation.command == "load" && response.ok && response.metadata == nil) || response.metadata.map({ $0.protocol_version != 1 }) == true {
+        if (operation.command == "load" && response.ok && response.metadata == nil) || response.metadata.map({ $0.protocol_version != 2 }) == true {
           self.engineUnavailable = true
           self.protocolRejected = true
           self.error = L("Incompatible local engine protocol.")

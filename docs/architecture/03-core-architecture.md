@@ -1,5 +1,7 @@
 # Контракты локального ядра
 
+**Состояние выделения runtime.** Rust workspace и его контрактные тесты вынесены в отдельный `ascend-engine`. `LocalEngine::open(path)` / `execute_legacy_json(bytes)` / `close()` работают через owner thread с bounded queue; CLI `ascend-bridge` использует тот же API. Путь профиля выбирает хост. Версии приложения и движка независимы; JSONL сохраняет команды и схему состояния; protocol v2 отражает несовместимое изменение metadata и обязательный путь профиля. SQLite schema не меняется. Публичный macOS-клиент собирается с отдельным checkout движка (`ASCEND_ENGINE_DIR`), без submodule. FFI, XCFramework, новый серверный протокол, outbox и синхронизация ещё не реализованы.
+
 Извлечь Engine::run, advance и сборку snapshot из main.rs в ascend-runtime. Конструктор принимает директорию профиля и часы с now_utc, monotonic и local_day. В тестах фиксировать также генератор UUID. Команды импорта по пути остаются только у desktop-адаптера с выбранным пользователем файлом. Таймер передаёт типизированное наблюдение длительности; серверный API этот вход не принимает.
 
 ```mermaid

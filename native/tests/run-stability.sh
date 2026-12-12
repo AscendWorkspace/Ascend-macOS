@@ -2,6 +2,8 @@
 set -eu
 ASCEND_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ASCEND_ROOT"
+ASCEND_ENGINE_DIR=$("$ASCEND_ROOT/scripts/engine-path.sh")
+export ASCEND_ENGINE_DIR
 . "$ASCEND_ROOT/scripts/swift-cache.sh"
 mkdir -p target/native-tests
 xcrun swiftc -O -warnings-as-errors -swift-version 5 -parse-as-library \
@@ -15,4 +17,4 @@ xcrun swiftc -O -warnings-as-errors -swift-version 5 -parse-as-library \
   native/Sources/Appearance.swift native/Sources/WorkspaceScrolling.swift native/Sources/WorkspacePolishState.swift native/tests/StabilityTests.swift \
   -o target/native-tests/StabilityTests
 target/native-tests/StabilityTests /usr/bin/python3 native/tests/FakeEngine.py target/ASCEND.iconset/icon_256x256.png
-python3 native/tests/bridge_smoke.py
+ASCEND_ENGINE_BIN="$ASCEND_ROOT/target/release/ascend-engine" python3 "$ASCEND_ENGINE_DIR/tests/ipc/bridge_smoke.py"
