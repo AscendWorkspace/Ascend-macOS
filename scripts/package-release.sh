@@ -16,6 +16,7 @@ if [ ! -d "$APP" ]; then
     exit 1
 fi
 python3 scripts/verify-artifact.py "$APP"
+python3 scripts/verify-privacy.py "$APP"
 plutil -lint "$APP/Contents/Info.plist"
 codesign --verify --deep --strict "$APP"
 for binary in "$APP/Contents/MacOS/ASCEND" "$APP/Contents/MacOS/ascend-engine" "$APP/Contents/MacOS/whisper-cli" "$APP/Contents/Helpers/ASCEND Notifications.app/Contents/MacOS/ASCEND-Notifications"; do
@@ -82,7 +83,8 @@ python3 scripts/verify-artifact.py "$WORK/zip-check/ASCEND.app"
     shasum -a 256 -c SHA256SUMS.txt
 )
 # Replace previous packages only after verification succeeds.
-for file in "$DMG" "$ZIP" SHA256SUMS.txt; do
+cp "$APP/Contents/Resources/BuildManifest.json" "$WORK/manifest.json"
+for file in "$DMG" "$ZIP" SHA256SUMS.txt manifest.json; do
     mv -f "$WORK/$file" "$DIST/$file"
 done
 printf 'Release packages ready in %s\n' "$DIST"

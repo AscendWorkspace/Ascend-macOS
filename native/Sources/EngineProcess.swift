@@ -195,6 +195,24 @@ final class EngineProcess: @unchecked Sendable {
       DispatchQueue.main.async { completion(result) }
     }
   }
+  /// A transport failure may follow a committed write. Wait for the old writer
+  /// to exit before opening the same profile. The Store only reloads its state.
+  func reopenAfterExit(_ completion: @escaping @MainActor @Sendable (Result<EngineProcess, Error>) -> Void) {
+    queue.async { [self] in
+      let result = Result {
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+          Thread.sleep(forTimeInterval: 0.02)
+        }
+        guard !process.isRunning else { throw unavailable() }
+        return try EngineProcess(executableURL: process.executableURL, arguments: process.arguments,
+                                 timeout: timeout, maxResponseBytes: maxResponseBytes)
+      }
+      DispatchQueue.main.async { completion(result) }
+    }
+  }
+  var transportClosed: Bool { isStopped }
+
   func shutdown() {
     lock.lock()
     let first = !stopped

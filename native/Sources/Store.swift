@@ -197,6 +197,25 @@ import UniformTypeIdentifiers
       if case .failure = result { self.terminationFailed = true }
       switch result {
       case .failure(let error):
+        let recover = engine.transportClosed && operation.command != "load" && !self.terminating
+        if recover {
+          self.engine = nil
+          self.preview = nil
+          self.focusReporter.invalidate()
+          engine.reopenAfterExit { [weak self] replacement in
+            guard let self, !self.stopped, !self.terminating else {
+              if case .success(let unused) = replacement { unused.shutdown() }
+              return
+            }
+            switch replacement {
+            case .success(let next):
+              self.engine = next
+              self.send("load")
+            case .failure(let failure):
+              self.error = failure.localizedDescription
+            }
+          }
+        }
         self.presence.end()
         self.engineUnavailable = true
         let abandoned = self.pending
@@ -252,7 +271,7 @@ import UniformTypeIdentifiers
           operation.result?(nil, response.extra?.ai_result)
         } else {
           self.terminationFailed = true
-          if operation.command == "tick" { self.engineUnavailable = true }
+          if ["tick", "load"].contains(operation.command) { self.engineUnavailable = true }
           if operation.command == "presence" { self.presence.end() }
           if operation.command == "start" {
             self.presence.end()

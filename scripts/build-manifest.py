@@ -54,4 +54,8 @@ identity.update(source_commit=source_commit,
                 whisper_commit=run('git', '-C', 'target/whisper-v1.9.6', 'rev-parse', 'HEAD'),
                 cargo_lock_sha256=hashlib.sha256((engine_root/'Cargo.lock').read_bytes()).hexdigest())
 path = Path(sys.argv[1])/'Contents/Resources/BuildManifest.json'
+for name, key in [('PrivacyInfo.xcprivacy', 'privacy_sha256'), ('ThirdPartyLicenses/sbom.cdx.json', 'sbom_sha256')]:
+    asset = path.parent / name
+    if asset.is_file():
+        identity[key] = hashlib.sha256(asset.read_bytes()).hexdigest()
 path.write_text(json.dumps(identity, indent=2)+'\n')

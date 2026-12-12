@@ -14,8 +14,8 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
 IDENTITY = {
-    'product_version': '0.8.0-beta.2', 'bundle_version': '0.8.0',
-    'build': '33', 'protocol_version': 2, 'engine_version': '0.11.0',
+    'product_version': '0.9.0-beta.1', 'bundle_version': '0.9.0',
+    'build': '34', 'protocol_version': 2, 'engine_version': '0.12.0',
 }
 
 

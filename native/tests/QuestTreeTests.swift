@@ -9,7 +9,7 @@ import Foundation
   ) -> Quest {
     Quest(
       id: id, title: id, outcome: "Verified work", skill_id: skill, kind: kind, priority: 2,
-      estimate_minutes: 25, planned_sessions: 1, difficulty: 1, bonus_milli: 0,
+      estimate_minutes: 25, planned_sessions: kind == "Habit" ? 0 : 1, difficulty: 1, bonus_milli: 0,
       deadline: nil, dependencies: parents, status: "Planned")
   }
   static func main() {
@@ -66,6 +66,11 @@ import Foundation
     precondition(state.fulfilledQuestIDs == ["task"])
     precondition(!state.skillQuestsCompleted("local"))
     precondition(!state.questFulfilled(state.quests[1]))
+    var oneDay = state
+    oneDay.quests[1].planned_sessions = 1
+    precondition(oneDay.questFulfilled(oneDay.quests[1]))
+    precondition(oneDay.fulfilledQuestIDs == ["task", "habit"])
+    precondition(oneDay.verificationCap("local") == 2)
     precondition(state.verificationCap("local") == 1)
 
     var empty = state
