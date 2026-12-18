@@ -175,7 +175,7 @@ struct SessionControls: View {
       }.fixedSize().pointingHandCursor()
       Button { notesShown.toggle() } label: { Image(systemName: "note.text") }
         .accessibilityLabel("Session notes").help("Session notes").pointingHandCursor()
-        .popover(isPresented: $notesShown) { SessionNotes(active: active, text: store.latestNotes(for: active)) }
+        .popover(isPresented: $notesShown) { SessionNotes(active: active, text: store.latestNotes(for: active), onSubmit: { notesShown = false }) }
       Menu {
         Button("Reset timer") { confirmReset = true }
         Button("Cancel session", role: .destructive) { confirmCancel = true }
@@ -189,18 +189,21 @@ private struct SessionNotes: View {
   @EnvironmentObject private var store: Store
   let active: ActiveSession
   @State private var draft: String
-  init(active: ActiveSession, text: String) {
+  let onSubmit: () -> Void
+  init(active: ActiveSession, text: String, onSubmit: @escaping () -> Void) {
     self.active = active
+    self.onSubmit = onSubmit
     _draft = State(initialValue: text)
   }
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text("Session notes").font(.headline)
-      TextField("Add a session note", text: Binding(get: { draft }, set: { value in
+      WorkspaceMultilineEditor(text: Binding(get: { draft }, set: { value in
         guard draft != value else { return }
         draft = value
         store.send("notes", ["id": active.id, "text": value])
-      }), axis: .vertical).lineLimit(2...8)
+      }), label: L("Add a session note"), initiallyFocused: true, onSubmit: onSubmit)
+        .frame(height: 96).modifier(WorkspaceInputChrome())
     }.padding(16).frame(width: 290)
   }
 }

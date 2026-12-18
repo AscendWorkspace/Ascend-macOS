@@ -83,6 +83,8 @@ struct SheetShell<Content: View>: View {
         }
         .toggleStyle(TrailingSwitchStyle()).controlSize(.large)
       }
+      .environment(\.workspaceSubmit, submit)
+      .onSubmit(submit)
     }
     .frame(width: 530)
     .background { if scheme == .light { AppChrome.canvas(scheme: scheme) } }
@@ -90,8 +92,12 @@ struct SheetShell<Content: View>: View {
       if presentation == store.sheetGeneration { store.sheet = nil }
     }
     .onReceive(NotificationCenter.default.publisher(for: .ascendSave)) { _ in
-      if presentation == store.sheetGeneration && store.sheet != nil && valid && !store.busy { save() }
+      submit()
     }
+  }
+
+  private func submit() {
+    if presentation == store.sheetGeneration && store.sheet != nil && valid && !store.busy { save() }
   }
 }
 
@@ -1022,20 +1028,22 @@ struct ExcuseForm: View {
   @EnvironmentObject var store: Store
   let id: String?
   @State private var reason = ""
-  @FocusState private var reasonFocused: Bool
   var body: some View {
     let _ = locale
     SheetShell(
       title: id == nil ? "Rest day" : "Reschedule",
-      valid: !reason.trimmingCharacters(in: .whitespaces).isEmpty, height: 150,
+      valid: !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, height: 150,
       save: {
         let presentation = store.sheetGeneration
         store.send("excuse", ["id": id as (any Sendable)? ?? NSNull(), "reason": reason]) {
           store.dismissSheet(ifGeneration: presentation)
         }
       }
-    ) { TextField("Reason", text: $reason, axis: .vertical).lineLimit(2...4)
-        .focused($reasonFocused).onAppear { reasonFocused = true } }
+    ) {
+      Text("Reason").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+      WorkspaceMultilineEditor(text: $reason, label: L("Reason"), initiallyFocused: true)
+        .frame(height: 76).modifier(WorkspaceInputChrome())
+    }
   }
 }
 

@@ -24,6 +24,7 @@ import SwiftUI
         let flushAI: () -> Void = {
           Task { @MainActor in
             await Self.ai?.prepareToTerminate()
+            await self.tray?.prepareToTerminate()
             sender.reply(toApplicationShouldTerminate: true)
           }
         }
@@ -71,7 +72,15 @@ import SwiftUI
           }
         }
         .onReceive(store.$aiWorkspace) { ai.attach(to: store, workspace: $0) }
-        .onOpenURL { notifications.openRoute($0) }
+        .onOpenURL { url in
+          if url.scheme == "ascend-session", url.host == "open" {
+            if store.sheet == nil { store.navigate(.dashboard) }
+            delegate.tray?.showMain()
+            NSApp.activate(ignoringOtherApps: true)
+          } else {
+            notifications.openRoute(url)
+          }
+        }
         .environment(\.locale, AppLanguage.resolved(language).locale)
     }
     .defaultSize(width: 1120, height: 760)
@@ -134,14 +143,17 @@ private struct TrayInstallation: View {
   private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
   private let popover = NSPopover()
   private var subscription: AnyCancellable?
+  private let openMain: () -> Void
+  #if ASCEND_LIVE_ACTIVITIES && canImport(ActivityKit)
+  private var liveActivity: AnyObject?
+  #endif
 
   init(store: Store, openMain: @escaping () -> Void) {
+    self.openMain = openMain
     super.init()
     popover.behavior = .transient
     let content = TrayContent { [weak self] in
-      self?.popover.performClose(nil)
-      openMain()
-      NSApp.activate(ignoringOtherApps: true)
+      self?.showMain()
     }.environmentObject(store).environmentObject(store.sessionTime)
     popover.contentViewController = NSHostingController(rootView: content)
     item.button?.target = self
@@ -160,6 +172,30 @@ private struct TrayInstallation: View {
         self?.item.button?.title = time
         self?.item.button?.toolTip = "ASCEND · " + L(SessionMotionState(snapshot?.active).rawValue)
       }
+    #if ASCEND_LIVE_ACTIVITIES && canImport(ActivityKit)
+    if #available(macOS 27.3, *),
+       Bundle.main.builtInPlugInsURL.map({ FileManager.default.fileExists(atPath: $0.appendingPathComponent("ASCENDLiveActivity.appex").path) }) == true {
+      liveActivity = SessionLiveActivityController(store: store) { [weak self] visible in
+        guard let self, self.item.isVisible != visible else { return }
+        if !visible { self.popover.performClose(nil) }
+        self.item.isVisible = visible
+      }
+    }
+    #endif
+  }
+
+  func showMain() {
+    popover.performClose(nil)
+    openMain()
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
+  func prepareToTerminate() async {
+    #if ASCEND_LIVE_ACTIVITIES && canImport(ActivityKit)
+    if #available(macOS 27.3, *), let controller = liveActivity as? SessionLiveActivityController {
+      await controller.stop()
+    }
+    #endif
   }
 
   func updateIcon(_ scheme: ColorScheme) {

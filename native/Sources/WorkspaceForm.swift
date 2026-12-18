@@ -1,5 +1,16 @@
 import SwiftUI
 
+private struct WorkspaceSubmitKey: EnvironmentKey {
+  static let defaultValue: (() -> Void)? = nil
+}
+
+extension EnvironmentValues {
+  var workspaceSubmit: (() -> Void)? {
+    get { self[WorkspaceSubmitKey.self] }
+    set { self[WorkspaceSubmitKey.self] = newValue }
+  }
+}
+
 struct WorkspaceDialog<Content: View>: View {
   @Environment(\.sheetPresentation) private var presentation
   @Environment(\.colorScheme) private var scheme
@@ -37,6 +48,8 @@ struct WorkspaceDialog<Content: View>: View {
 
       RowDivider()
       WorkspaceDialogBody(maxHeight: bodyLimit, content: content)
+        .environment(\.workspaceSubmit, submit)
+        .onSubmit(submit)
     }
     .frame(width: 550)
     .fixedSize(horizontal: false, vertical: true)
@@ -46,8 +59,12 @@ struct WorkspaceDialog<Content: View>: View {
       if presentation == store.sheetGeneration { store.sheet = nil }
     }
     .onReceive(NotificationCenter.default.publisher(for: .ascendSave)) { _ in
-      if presentation == store.sheetGeneration && store.sheet != nil && valid && !store.busy { save() }
+      submit()
     }
+  }
+
+  private func submit() {
+    if presentation == store.sheetGeneration && store.sheet != nil && valid && !store.busy { save() }
   }
 }
 
