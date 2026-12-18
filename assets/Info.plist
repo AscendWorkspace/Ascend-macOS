@@ -31,7 +31,6 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>ascend-notification</string>
-				<string>ascend-session</string>
 			</array>
 		</dict>
 	</array>
