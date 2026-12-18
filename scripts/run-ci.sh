@@ -22,6 +22,7 @@ swift_tests() {
     run ./native/tests/run-notifications.sh
     run ./native/tests/run-presence.sh
     run ./native/tests/run-orb.sh
+    run ./native/tests/run-live-activity.sh
 }
 engine() {
     run ./scripts/cargo.sh build --release --locked -p ascend-bridge

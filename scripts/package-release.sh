@@ -25,6 +25,14 @@ for binary in "$APP/Contents/MacOS/ASCEND" "$APP/Contents/MacOS/ascend-engine" "
         exit 1
     fi
 done
+WIDGET="$APP/Contents/PlugIns/ASCENDLiveActivity.appex"
+if [ -d "$WIDGET" ]; then
+    plutil -lint "$WIDGET/Contents/Info.plist"
+    if [ "$(lipo -archs "$WIDGET/Contents/MacOS/ASCENDLiveActivity")" != arm64 ]; then
+        echo 'Expected arm64 Live Activity extension' >&2
+        exit 1
+    fi
+fi
 WORK=$(mktemp -d "$DIST/.release.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 trap 'exit 130' INT

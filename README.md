@@ -46,7 +46,7 @@ Define what you want to learn, break it down into quests, practice consistently,
 | **Skill progression** | Build personal skill trees, earn XP, level up, and define relationships between skills. |
 | **Quests** | Break goals into actionable tasks and milestones with dependencies that also respond to daily quest completion. |
 | **Every day quests** | Set recurring skill quests for every day, indefinitely or for a fixed number of days; completion resets at local midnight, earns 1 XP × difficulty (up to 4 XP per day across recurring quests), and contributes to priority-weighted discipline over the last 28 days. Past commitments retain their recorded priority and completion; changes to an existing day’s commitment take effect the next day. Shortening a recurring quest never prevents completion of today’s recorded obligation; the new end takes effect at local midnight. Paused quests must be returned to the plan before starting or logging time. |
-| **Focus sessions** | Track deliberate practice with configurable focus rules and optional camera-based presence detection. |
+| **Focus sessions** | Track deliberate practice with configurable focus rules and optional camera-based presence detection. On macOS 27.3+, a running or paused session can appear as a native Live Activity in the menu bar. |
 | **Balance & analytics** | Review practice time, experience, discipline, and development across different periods. |
 | **Journal** | Record reflections and keep a history of your personal development, with multi-selection for deleting entries. |
 | **AI assistant** | Get contextual assistance with planning and quest creation. |
@@ -83,6 +83,8 @@ cd Ascend-macOS
 ```
 
 Set `ASCEND_ENGINE_DIR` if the private checkout is elsewhere. The build compiles the helper into `target/release/ascend-engine` and embeds it inside `ASCEND.app`. No submodule, private repository URL, or credentials are required in the public repository. Existing macOS profiles keep their original Application Support path. The 0.9.0-beta.1 development build (bundle 0.9.0, build 34) uses Engine 0.12.0 and IPC protocol 2. The first open upgrades SQLite v1 to v2 and saves a recovery copy. Back up your profile before upgrading. See [build checks and recovery](docs/ci.md).
+
+Use Xcode 27.3 or later to include the native Live Activity extension. Older SDKs build without it. On older macOS releases, between sessions, or if Live Activities are disabled or dismissed, Ascend keeps its existing menu bar item. Clicking the Live Activity opens the app's dashboard; session controls remain available there. For testing the extension, quit any running Ascend instance, build with `./scripts/build-app.sh`, then launch the app bundle with `open dist/ASCEND.app`.
 
 If Rust is not installed, run `./scripts/setup.sh` to prepare a local toolchain. The build downloads and compiles the bundled Whisper engine. `./scripts/build-app.sh` builds `dist/ASCEND.app` without launching it.
 

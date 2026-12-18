@@ -192,14 +192,28 @@ private struct WorkspaceScrollProbe: NSViewRepresentable {
 /// The one multiline form field uses a native editor so its actual inner clip
 /// receives the same decoration, without intercepting text input or scrolling.
 struct WorkspaceMultilineEditor: NSViewRepresentable {
+  @Environment(\.workspaceSubmit) private var formSubmit
   @Binding var text: String
   let label: String
   var initiallyFocused = false
+  var onSubmit: (() -> Void)? = nil
   func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
   func makeNSView(context: Context) -> NSScrollView {
-    let scroll = NSTextView.scrollableTextView()
+    let scroll = NSScrollView()
     scroll.borderType = .noBorder
-    guard let editor = scroll.documentView as? NSTextView else { return scroll }
+    scroll.hasVerticalScroller = true
+    scroll.autohidesScrollers = true
+    let editor = WorkspaceSubmitTextView(frame: NSRect(x: 0, y: 0, width: 180, height: 36))
+    editor.isVerticallyResizable = true
+    editor.isHorizontallyResizable = false
+    editor.autoresizingMask = [.width]
+    editor.minSize = NSSize(width: 0, height: 0)
+    editor.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    editor.textContainer?.containerSize = NSSize(width: 180, height: CGFloat.greatestFiniteMagnitude)
+    editor.textContainer?.widthTracksTextView = true
+    editor.textContainer?.heightTracksTextView = false
+    editor.onSubmit = onSubmit ?? formSubmit
+    scroll.documentView = editor
     editor.font = .systemFont(ofSize: NSFont.systemFontSize)
     editor.isRichText = false
     editor.importsGraphics = false
@@ -216,7 +230,8 @@ struct WorkspaceMultilineEditor: NSViewRepresentable {
   }
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     context.coordinator.text = $text
-    guard let editor = scroll.documentView as? NSTextView else { return }
+    guard let editor = scroll.documentView as? WorkspaceSubmitTextView else { return }
+    editor.onSubmit = onSubmit ?? formSubmit
     editor.setAccessibilityLabel(label)
     if initiallyFocused { context.coordinator.requestFocus(editor) }
     if editor.string != text && !editor.hasMarkedText() {
@@ -229,7 +244,10 @@ struct WorkspaceMultilineEditor: NSViewRepresentable {
     context.coordinator.decoration.scheduleRefresh()
   }
   static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
-    (scroll.documentView as? NSTextView)?.delegate = nil
+    if let editor = scroll.documentView as? WorkspaceSubmitTextView {
+      editor.delegate = nil
+      editor.onSubmit = nil
+    }
     coordinator.decoration.detach()
   }
   @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
@@ -256,5 +274,23 @@ struct WorkspaceMultilineEditor: NSViewRepresentable {
         text.wrappedValue = editor.string
       }
     }
+  }
+}
+
+// Like the AI composer, preserve input-method composition and modified Return
+// commands. A form with an invalid/busy submit action consumes Return without saving.
+private final class WorkspaceSubmitTextView: NSTextView {
+  var onSubmit: (() -> Void)?
+
+  override func keyDown(with event: NSEvent) {
+    let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    if isEditable, !hasMarkedText(), let onSubmit,
+       (event.keyCode == 36 || event.keyCode == 76),
+       modifiers.intersection([.command, .control, .option]).isEmpty {
+      if modifiers.contains(.shift) { insertText("\n", replacementRange: selectedRange()) }
+      else if !event.isARepeat { onSubmit() }
+      return
+    }
+    super.keyDown(with: event)
   }
 }
