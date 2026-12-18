@@ -357,7 +357,28 @@ enum SessionMotionTests {
     print("Simple tuning geometry: \(cases) combinations")
   }
 
+  private static func checkMenuBarClicks() {
+    let button = CGRect(x: 400, y: 874, width: 84, height: 22)
+    precondition(menuBarStatusHit(CGPoint(x: 442, y: 885), button: button, screenTop: 900))
+    precondition(menuBarStatusHit(CGPoint(x: 442, y: 899), button: button, screenTop: 900))
+    precondition(menuBarStatusHit(CGPoint(x: 442, y: 900), button: button, screenTop: 900))
+    precondition(!menuBarStatusHit(CGPoint(x: 500, y: 900), button: button, screenTop: 900))
+    precondition(!menuBarStatusHit(CGPoint(x: 442, y: 873), button: button, screenTop: 900))
+    var routing = MenuBarClickRouting()
+    precondition(routing.acceptStatusAction(at: 1))
+    precondition(!routing.acceptOutsideDismissal(at: 1))
+    precondition(!routing.acceptOutsideDismissal(at: 0.9))
+    precondition(routing.acceptOutsideDismissal(at: 2))
+    precondition(!routing.acceptStatusAction(at: 2))
+    precondition(!routing.acceptOutsideDismissal(at: 2))
+    precondition(routing.acceptStatusAction(at: 2.01))
+    precondition(!routing.acceptStatusAction(at: 2.01))
+    precondition(routing.acceptStatusAction(at: 2.02))
+    print("Menu bar click routing OK: top edge, duplicate events, stale events and rapid clicks")
+  }
+
   static func run() {
+    checkMenuBarClicks()
     checkTimerParticles()
     checkProjectionEquivalence()
     checkPanelSparks()
@@ -424,19 +445,22 @@ enum SessionMotionTests {
     counting.presence_confirmed = true
     precondition(menuBarClock(counting, seconds: -1) == "00:00")
     precondition(menuBarClock(counting, seconds: 0) == "00:00")
-    precondition(menuBarClock(counting, seconds: 5) == "00:05")
-    precondition(menuBarClock(counting, seconds: 3599) == "59:59")
-    precondition(menuBarClock(counting, seconds: 3600) == "01:00:00")
-    precondition(menuBarClock(counting, seconds: 360000) == "100:00:00")
+    precondition(menuBarClock(counting, seconds: 5) == "00:00")
+    precondition(menuBarDuration(59) == "00:00" && menuBarDuration(60) == "00:01")
+    precondition(menuBarDuration(119) == "00:01" && menuBarDuration(120) == "00:02")
+    precondition(menuBarDuration(7200) == "02:00")
+    precondition(menuBarClock(counting, seconds: 3599) == "00:59")
+    precondition(menuBarClock(counting, seconds: 3600) == "01:00")
+    precondition(menuBarClock(counting, seconds: 360000) == "100:00")
     counting.running = false
-    precondition(menuBarClock(counting, seconds: 5) == "00:05")
+    precondition(menuBarClock(counting, seconds: 5400) == "01:30")
     counting.running = true
     counting.focus_confirmed = false
-    precondition(menuBarClock(counting, seconds: 5) == "00:05")
+    precondition(menuBarClock(counting, seconds: 120) == "00:02")
     counting.focus_confirmed = true
     counting.strict = true
     counting.presence_confirmed = false
-    precondition(menuBarClock(counting, seconds: 5) == "00:05")
+    precondition(menuBarClock(counting, seconds: 180) == "00:03")
     precondition(sessionFraction(90, plan: 60) == 1 && sessionFraction(5, plan: 0) == 0)
     precondition(sessionFraction(10, plan: .nan) == 0)
     for preference in MotionPreference.allCases {

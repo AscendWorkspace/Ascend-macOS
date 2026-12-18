@@ -67,11 +67,42 @@ func sessionClock(_ seconds: Int) -> String {
   return pair(time / 3600) + ":" + pair(time / 60 % 60) + ":" + pair(time % 60)
 }
 
-/// Keep the clock visible between sessions and while a session waits or pauses.
+/// Menu-bar and panel clocks use hours:minutes, rounded down, never seconds.
+/// The dashboard clock and particle simulation retain their second precision.
+func menuBarDuration(_ seconds: Int) -> String {
+  String(sessionClock(seconds).dropLast(3))
+}
+
 func menuBarClock(_ active: ActiveSession?, seconds: Int) -> String {
   guard active != nil else { return "00:00" }
-  let value = sessionClock(seconds)
-  return seconds < 3600 ? String(value.dropFirst(3)) : value
+  return menuBarDuration(seconds)
+}
+
+/// The status item accepts clicks all the way to the top edge of its display.
+/// Its NSView bounds alone may exclude that menu-bar margin.
+func menuBarStatusHit(_ point: CGPoint, button: CGRect, screenTop: CGFloat) -> Bool {
+  let tolerance: CGFloat = 1
+  return point.x >= button.minX - tolerance && point.x <= button.maxX + tolerance
+    && point.y >= button.minY && point.y <= max(button.maxY, screenTop) + tolerance
+}
+
+/// The same physical mouse-down must not both dismiss and toggle the panel.
+/// Global monitors can also deliver an older event after a newer status action.
+struct MenuBarClickRouting {
+  private var lastStatusAction = -TimeInterval.infinity
+  private var lastOutsideDismissal = -TimeInterval.infinity
+
+  mutating func acceptStatusAction(at timestamp: TimeInterval) -> Bool {
+    guard timestamp > lastStatusAction else { return false }
+    lastStatusAction = timestamp
+    return timestamp > lastOutsideDismissal
+  }
+
+  mutating func acceptOutsideDismissal(at timestamp: TimeInterval) -> Bool {
+    guard timestamp > max(lastStatusAction, lastOutsideDismissal) else { return false }
+    lastOutsideDismissal = timestamp
+    return true
+  }
 }
 
 struct OrbParameters {

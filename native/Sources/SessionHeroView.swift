@@ -145,7 +145,6 @@ struct SessionNumberTransition: ViewModifier {
 struct SessionControls: View {
   @EnvironmentObject private var store: Store
   let active: ActiveSession
-  var onFinish: (() -> Void)? = nil
   @State private var notesShown = false
   @State private var confirmReset = false
   @State private var confirmCancel = false
@@ -171,7 +170,6 @@ struct SessionControls: View {
       }.pointingHandCursor()
       Button("Finish session") {
         store.finish()
-        onFinish?()
       }.fixedSize().pointingHandCursor()
       Button { notesShown.toggle() } label: { Image(systemName: "note.text") }
         .accessibilityLabel("Session notes").help("Session notes").pointingHandCursor()
@@ -185,7 +183,7 @@ struct SessionControls: View {
   }
 }
 
-private struct SessionNotes: View {
+struct SessionNotes: View {
   @EnvironmentObject private var store: Store
   let active: ActiveSession
   @State private var draft: String

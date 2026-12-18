@@ -24,7 +24,6 @@ import SwiftUI
         let flushAI: () -> Void = {
           Task { @MainActor in
             await Self.ai?.prepareToTerminate()
-            await self.tray?.prepareToTerminate()
             sender.reply(toApplicationShouldTerminate: true)
           }
         }
@@ -38,7 +37,10 @@ import SwiftUI
     return .terminateLater
   }
   func applicationWillTerminate(_ notification: Notification) {
-    MainActor.assumeIsolated { Self.store?.shutdown() }
+    MainActor.assumeIsolated {
+      tray?.shutdown()
+      Self.store?.shutdown()
+    }
   }
 }
 
@@ -72,15 +74,7 @@ import SwiftUI
           }
         }
         .onReceive(store.$aiWorkspace) { ai.attach(to: store, workspace: $0) }
-        .onOpenURL { url in
-          if url.scheme == "ascend-session", url.host == "open" {
-            if store.sheet == nil { store.navigate(.dashboard) }
-            delegate.tray?.showMain()
-            NSApp.activate(ignoringOtherApps: true)
-          } else {
-            notifications.openRoute(url)
-          }
-        }
+        .onOpenURL { notifications.openRoute($0) }
         .environment(\.locale, AppLanguage.resolved(language).locale)
     }
     .defaultSize(width: 1120, height: 760)
@@ -139,93 +133,367 @@ private struct TrayInstallation: View {
   }
 }
 
+// An arrowless nonactivating window, rather than a popover whose material
+// changes between inactive and key appearances.
+@MainActor private final class TrayPanel: NSPanel {
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { false }
+}
+
 @MainActor private final class TrayController: NSObject {
-  private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-  private let popover = NSPopover()
+  private static let panelSize = NSSize(width: 300, height: 166)
+  // Keep the same icon and clock visible whether the panel is open or closed.
+  private static let compactStatusWidth: CGFloat = 84
+  private let item = NSStatusBar.system.statusItem(withLength: TrayController.compactStatusWidth)
+  private let panel = TrayPanel(contentRect: NSRect(origin: .zero, size: TrayController.panelSize),
+                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+  private weak var store: Store?
+  private var localMonitor: Any?
+  private var globalMonitor: Any?
   private var subscription: AnyCancellable?
   private let openMain: () -> Void
-  #if ASCEND_LIVE_ACTIVITIES && canImport(ActivityKit)
-  private var liveActivity: AnyObject?
-  #endif
+  private let presentation = TrayPresentation()
+  private var compactIcon: NSImage?
+  private var clockTitle = "00:00"
+  private var phaseTitle = L("Ready")
+  private var isExpanded = false
+  private var transitionID = 0
+  private var clickRouting = MenuBarClickRouting()
 
   init(store: Store, openMain: @escaping () -> Void) {
     self.openMain = openMain
+    self.store = store
     super.init()
-    popover.behavior = .transient
+    panel.appearance = NSAppearance(named: .darkAqua)
+    panel.animationBehavior = .none
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.level = .popUpMenu
+    panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
+    panel.hidesOnDeactivate = false
+    panel.isReleasedWhenClosed = false
+    panel.isMovable = false
     let content = TrayContent { [weak self] in
       self?.showMain()
-    }.environmentObject(store).environmentObject(store.sessionTime)
-    popover.contentViewController = NSHostingController(rootView: content)
+    }.environmentObject(store).environmentObject(store.sessionTime).environmentObject(presentation)
+    let host = NSHostingController(rootView: content)
+    // The hosting controller must not resize the window as its content changes.
+    host.sizingOptions = []
+    panel.contentViewController = host
+    panel.setContentSize(Self.panelSize)
+    host.view.layoutSubtreeIfNeeded()
     item.button?.target = self
     item.button?.action = #selector(toggle)
+    _ = item.button?.sendAction(on: [.leftMouseDown, .rightMouseUp])
     item.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
     if let url = Bundle.main.url(forResource: "ASCEND-MenuBar", withExtension: "png"),
        let image = NSImage(contentsOf: url) {
-      image.size = NSSize(width: 22, height: 22)
+      image.size = NSSize(width: 20, height: 20)
       image.isTemplate = false
-      item.button?.image = image
-      item.button?.imagePosition = .imageLeading
+      compactIcon = image
     }
-    subscription = store.$stateSnapshot.combineLatest(store.sessionTime.$elapsedSeconds)
-      .sink { [weak self] snapshot, seconds in
-        let time = menuBarClock(snapshot?.active, seconds: seconds)
-        self?.item.button?.title = time
-        self?.item.button?.toolTip = "ASCEND · " + L(SessionMotionState(snapshot?.active).rawValue)
+    subscription = store.$stateSnapshot.combineLatest(store.sessionTime.$elapsedSeconds, store.$engineUnavailable)
+      .sink { [weak self] snapshot, seconds, unavailable in
+        guard let self else { return }
+        let clock = menuBarClock(snapshot?.active, seconds: seconds)
+        let phase = L(unavailable ? "Engine unavailable" : SessionMotionState(snapshot?.active).rawValue)
+        guard clock != self.clockTitle || phase != self.phaseTitle else { return }
+        self.clockTitle = clock
+        self.phaseTitle = phase
+        self.updateStatusButton()
       }
-    #if ASCEND_LIVE_ACTIVITIES && canImport(ActivityKit)
-    if #available(macOS 27.3, *),
-       Bundle.main.builtInPlugInsURL.map({ FileManager.default.fileExists(atPath: $0.appendingPathComponent("ASCENDLiveActivity.appex").path) }) == true {
-      liveActivity = SessionLiveActivityController(store: store) { [weak self] visible in
-        guard let self, self.item.isVisible != visible else { return }
-        if !visible { self.popover.performClose(nil) }
-        self.item.isVisible = visible
-      }
-    }
-    #endif
+    updateStatusButton()
   }
 
   func showMain() {
-    popover.performClose(nil)
+    closePanel(immediate: true)
     openMain()
     NSApp.activate(ignoringOtherApps: true)
   }
 
-  func prepareToTerminate() async {
-    #if ASCEND_LIVE_ACTIVITIES && canImport(ActivityKit)
-    if #available(macOS 27.3, *), let controller = liveActivity as? SessionLiveActivityController {
-      await controller.stop()
-    }
-    #endif
+  func shutdown() {
+    closePanel(immediate: true)
+    NSStatusBar.system.removeStatusItem(item)
   }
 
   func updateIcon(_ scheme: ColorScheme) {
     let name = scheme == .dark ? "ASCEND-AppIcon" : "ASCEND-Light"
     guard let url = Bundle.main.url(forResource: name, withExtension: "icns"),
           let image = NSImage(contentsOf: url) else { return }
-    image.size = NSSize(width: 22, height: 22)
+    image.size = NSSize(width: 20, height: 20)
     image.isTemplate = false
-    item.button?.image = image
+    compactIcon = image
+    updateStatusButton()
+  }
+
+  private func updateStatusButton() {
+    guard let button = item.button else { return }
+    let selected = isExpanded || panel.isVisible
+    let width = max(Self.compactStatusWidth, 36 + CGFloat(clockTitle.count) * 8)
+    if item.length != width { item.length = width }
+    button.image = compactIcon
+    button.imagePosition = .imageLeading
+    button.title = clockTitle
+    button.setAccessibilityLabel("ASCEND · " + clockTitle)
+    button.toolTip = selected ? L("Hide session controls") : "ASCEND · " + phaseTitle
+  }
+
+  private var allowsMotion: Bool {
+    let preference = UserDefaults.standard.string(forKey: "motionEffects")
+      .flatMap(MotionPreference.init(rawValue:)) ?? .system
+    return preference.allowsAnimation(systemReduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
   }
 
   @objc private func toggle() {
     guard let button = item.button else { return }
-    let motion = UserDefaults.standard.string(forKey: "motionEffects").flatMap(MotionPreference.init(rawValue:)) ?? .system
-    popover.animates = motion.allowsAnimation(systemReduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-    if popover.isShown { popover.performClose(nil) }
-    else { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
+    let event = NSApp.currentEvent
+    if let event, event.type == .leftMouseDown || event.type == .rightMouseUp {
+      guard clickRouting.acceptStatusAction(at: event.timestamp) else { return }
+    }
+    if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+      closePanel(immediate: true)
+      showContextMenu(button)
+    } else if isExpanded {
+      closePanel()
+    } else {
+      showPanel(button)
+    }
+  }
+
+  // Use the event's position rather than the current cursor position: global
+  // monitors may deliver asynchronously, after the cursor has moved.
+  private func screenPoint(for event: NSEvent) -> NSPoint {
+    if let window = event.window {
+      return window.convertPoint(toScreen: event.locationInWindow)
+    }
+    return event.locationInWindow
+  }
+
+  private func statusButtonContains(_ event: NSEvent, at point: NSPoint) -> Bool {
+    guard let button = item.button, let window = button.window else { return false }
+    if event.window === window { return true }
+    let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+    // Include the screen's top edge above the actual button bounds. AppKit
+    // can route clicks there to the status item even if its view is inset.
+    return menuBarStatusHit(point, button: rect, screenTop: window.screen?.frame.maxY ?? rect.maxY)
+  }
+
+  private func dismissForOutsideClick(_ event: NSEvent) {
+    guard isExpanded, clickRouting.acceptOutsideDismissal(at: event.timestamp) else { return }
+    closePanel()
+  }
+
+  private func showPanel(_ button: NSStatusBarButton) {
+    guard let window = button.window, let screen = window.screen ?? NSScreen.main else { return }
+    // Refresh the status item before measuring its animation anchor.
+    transitionID += 1
+    let openingID = transitionID
+    let wasVisible = panel.isVisible
+    isExpanded = true
+    presentation.expanded = true
+    updateStatusButton()
+    window.contentView?.layoutSubtreeIfNeeded()
+    let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+    let visible = screen.visibleFrame
+    let size = Self.panelSize
+    let x = min(max(anchor.midX - size.width / 2, visible.minX + 6),
+                max(visible.minX + 6, visible.maxX - size.width - 6))
+    let y = min(anchor.minY, visible.maxY) - size.height - 2
+    let destination = NSRect(origin: NSPoint(x: x, y: max(visible.minY, y)), size: size)
+    panel.ignoresMouseEvents = false
+    if !wasVisible {
+      // The window retains its full layout size. Only the rendered surface
+      // stretches, avoiding repeated text/particle layout during animation.
+      presentation.anchorX = min(1, max(0, (anchor.midX - destination.minX) / size.width))
+      presentation.reveal = 0
+      panel.setFrame(destination, display: true)
+      panel.contentView?.layoutSubtreeIfNeeded()
+    }
+    panel.makeKeyAndOrderFront(nil)
+    panel.contentView?.layoutSubtreeIfNeeded()
+    if allowsMotion {
+      // Present the initial collapsed state before starting its expansion.
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.transitionID == openingID, self.isExpanded else { return }
+        withAnimation(.easeInOut(duration: 0.43)) {
+          self.presentation.reveal = 1
+        }
+      }
+    } else {
+      presentation.reveal = 1
+    }
+    installDismissMonitors()
+  }
+
+  private func closePanel(immediate: Bool = false) {
+    guard isExpanded || (immediate && panel.isVisible) else { return }
+    transitionID += 1
+    let closingID = transitionID
+    isExpanded = false
+    presentation.expanded = false
+    if let localMonitor { NSEvent.removeMonitor(localMonitor) }
+    if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+    localMonitor = nil
+    globalMonitor = nil
+    panel.ignoresMouseEvents = true
+    let finish: () -> Void = { [weak self] in
+      guard let self, self.transitionID == closingID, !self.isExpanded else { return }
+      self.panel.orderOut(nil)
+      self.presentation.reveal = 0
+      self.updateStatusButton()
+    }
+    if immediate || !allowsMotion {
+      finish()
+      return
+    }
+    let duration = 0.37
+    let animation = Animation.easeInOut(duration: duration)
+    if #available(macOS 14.0, *) {
+      withAnimation(animation, completionCriteria: .logicallyComplete) {
+        presentation.reveal = 0
+      } completion: {
+        finish()
+      }
+    } else {
+      withAnimation(animation) { presentation.reveal = 0 }
+      DispatchQueue.main.asyncAfter(deadline: .now() + duration) { finish() }
+    }
+  }
+
+  private func installDismissMonitors() {
+    guard localMonitor == nil, globalMonitor == nil else { return }
+    localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+      guard let self else { return event }
+      if event.type == .keyDown {
+        if event.keyCode == 53, event.window === self.panel {
+          self.closePanel()
+          return nil
+        }
+        return event
+      }
+      // Let the status button handle its own second click. Also keep the
+      // panel open while interacting with its session-notes popover.
+      let point = self.screenPoint(for: event)
+      if self.statusButtonContains(event, at: point) { return event }
+      var eventWindow = event.window
+      while let window = eventWindow {
+        if window === self.panel { return event }
+        eventWindow = window.parent
+      }
+      if self.panel.frame.contains(point) { return event }
+      self.dismissForOutsideClick(event)
+      return event
+    }
+    globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+      // Global mouse monitors are delivered on the main thread.
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        let point = self.screenPoint(for: event)
+        guard !self.statusButtonContains(event, at: point) else { return }
+        self.dismissForOutsideClick(event)
+      }
+    }
+  }
+
+  private func showContextMenu(_ button: NSStatusBarButton) {
+    let menu = NSMenu()
+    menu.autoenablesItems = false
+    func add(_ title: String, _ action: Selector, enabled: Bool = true) {
+      let entry = NSMenuItem(title: L(title), action: action, keyEquivalent: "")
+      entry.target = self
+      entry.isEnabled = enabled
+      menu.addItem(entry)
+    }
+    add("Open ASCEND", #selector(openFromMenu))
+    add("New quest…", #selector(newQuestFromMenu),
+        enabled: store?.state?.settings.onboarded == true && store?.sheet == nil)
+    if let store, store.stateSnapshot?.active != nil {
+      let enabled = !store.busy && !store.engineUnavailable && store.sheet == nil
+      menu.addItem(.separator())
+      add("Reset timer", #selector(resetFromMenu), enabled: enabled)
+      add("Cancel session", #selector(cancelFromMenu), enabled: enabled)
+    }
+    menu.addItem(.separator())
+    add("Quit ASCEND", #selector(quitFromMenu))
+    let y = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+    _ = menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: y), in: button)
+  }
+
+  @objc private func openFromMenu() { showMain() }
+  @objc private func newQuestFromMenu() {
+    guard let store, store.state?.settings.onboarded == true, store.sheet == nil else { return }
+    store.newQuest()
+    showMain()
+  }
+  @objc private func quitFromMenu() { NSApp.terminate(nil) }
+  @objc private func resetFromMenu() { confirmSessionAction(reset: true) }
+  @objc private func cancelFromMenu() { confirmSessionAction(reset: false) }
+
+  private func confirmSessionAction(reset: Bool) {
+    guard let store, let active = store.stateSnapshot?.active,
+          !store.busy, !store.engineUnavailable, store.sheet == nil else { return }
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = L(reset ? "Reset the timer?" : "Cancel this session?")
+    alert.informativeText = L(reset ? "Counted time for this session returns to zero."
+                                    : "This session's time and notes will not be saved.")
+    alert.addButton(withTitle: L(reset ? "Cancel" : "Keep session"))
+    alert.addButton(withTitle: L(reset ? "Reset timer" : "Cancel session"))
+    NSApp.activate(ignoringOtherApps: true)
+    guard alert.runModal() == .alertSecondButtonReturn,
+          store.stateSnapshot?.active?.id == active.id, !store.busy,
+          !store.engineUnavailable, store.sheet == nil else { return }
+    if reset { store.send("reset_timer") }
+    else { store.send("discard_session", ["id": active.id]) }
   }
 }
 
+private final class TrayPresentation: ObservableObject {
+  @Published var expanded = false
+  @Published var reveal: CGFloat = 0
+  @Published var anchorX: CGFloat = 0.5
+}
+
 private struct TrayContent: View {
-  @StateObject private var systemAppearance = SystemAppearance()
-  @AppStorage("appearance") private var appearance = "system"
+  @EnvironmentObject private var presentation: TrayPresentation
   @AppStorage("language") private var language = "system"
   let showMain: () -> Void
 
   var body: some View {
     TrayMenu(showMain: showMain)
-      .modifier(WorkspaceAppearance(scheme: systemAppearance.resolved(appearance)))
+      .environment(\.colorScheme, .dark)
+      .tint(.white)
+      .foregroundStyle(.white)
+      .background(Color(white: 0.34), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+      .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+      .ignoresSafeArea()
+      .modifier(TrayReveal(progress: presentation.reveal, anchorX: presentation.anchorX))
+      .allowsHitTesting(presentation.expanded)
       .environment(\.locale, AppLanguage.resolved(language).locale)
+  }
+}
+
+// A top-anchored stretch rather than a window translation or a center zoom.
+// The panel becomes narrow first on closing, then contracts into the arrow.
+private struct TrayReveal: AnimatableModifier {
+  var progress: CGFloat
+  let anchorX: CGFloat
+  var animatableData: CGFloat {
+    get { progress }
+    set { progress = newValue }
+  }
+
+  func body(content: Content) -> some View {
+    let p = min(1, max(0, progress))
+    // The timing curve already eases both ends; avoid compounding it with
+    // aggressive easing here. A small vertical lead preserves the stretch.
+    let width = p * (0.85 + 0.15 * p)
+    let height = p * (1.15 - 0.15 * p)
+    return content
+      .scaleEffect(x: 0.10 + 0.90 * width, y: 0.025 + 0.975 * height,
+                   anchor: UnitPoint(x: anchorX, y: 0))
+      .opacity(Double(p * (2 - p)))
   }
 }
 
@@ -242,32 +510,19 @@ struct TrayMenu: View {
       } else {
         ProgressView().controlSize(.small)
       }
-      Divider()
-      HStack {
-        Button("Open ASCEND", action: showMain).pointingHandCursor()
-        Spacer()
-        Menu {
-          Button("New quest…") {
-            store.newQuest()
-            showMain()
-          }.disabled(store.state?.settings.onboarded != true || store.sheet != nil)
-          Divider()
-          Button("Quit ASCEND") { NSApp.terminate(nil) }
-        } label: { Image(systemName: "ellipsis.circle") }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .accessibilityLabel("More options").pointingHandCursor()
-      }.buttonStyle(.borderless)
     }
     .padding(16)
-    .frame(width: 350)
+    .frame(width: 300, height: 166)
   }
 }
 
 private struct TraySession: View {
   @EnvironmentObject private var store: Store
   @EnvironmentObject private var sessionTime: SessionClockState
+  @EnvironmentObject private var presentation: TrayPresentation
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @AppStorage("motionEffects") private var motion = MotionPreference.system
+  @State private var notesShown = false
   let quest: Quest?
   let active: ActiveSession?
   let showMain: () -> Void
@@ -275,44 +530,116 @@ private struct TraySession: View {
   var body: some View {
     let elapsed = active == nil ? 0 : sessionTime.elapsedSeconds
     let phase = SessionMotionState(active)
-    HStack(spacing: 12) {
-      TrayOrb(state: phase, progress: sessionFraction(elapsed, plan: Double(quest?.estimate_minutes ?? 0) * 60),
-              animate: motion.allowsAnimation(systemReduced: reduceMotion) && !store.engineUnavailable)
-        .frame(width: 84, height: 84)
-        .accessibilityHidden(true).allowsHitTesting(false)
-      VStack(alignment: .leading, spacing: 4) {
-        Text(verbatim: quest?.title ?? L("Nothing to practice yet"))
-          .font(.headline).lineLimit(2)
-        Text(verbatim: sessionClock(elapsed))
-          .font(.system(size: 27, weight: .medium)).monospacedDigit()
-        if store.engineUnavailable || active != nil {
-          Text(verbatim: L(store.engineUnavailable ? "Engine unavailable" : phase.rawValue))
-            .font(.caption).foregroundStyle(.secondary)
+    let planned = max(0, (quest?.estimate_minutes ?? 0) * 60)
+    let progress = sessionFraction(elapsed, plan: Double(planned))
+    let animate = presentation.expanded && motion.allowsAnimation(systemReduced: reduceMotion)
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 10) {
+        TrayOrb(state: phase, progress: progress, animate: animate && !store.engineUnavailable)
+          .frame(width: 46, height: 46)
+          .accessibilityHidden(true).allowsHitTesting(false)
+        VStack(alignment: .leading, spacing: 3) {
+          Text(verbatim: quest?.title ?? L("Nothing to practice yet"))
+            .font(.system(size: 14, weight: .semibold)).lineLimit(1)
+          if store.engineUnavailable || active != nil {
+            Text(verbatim: L(store.engineUnavailable ? "Engine unavailable" : phase.rawValue))
+              .font(.system(size: 12)).foregroundStyle(.secondary)
+          } else if let quest {
+            Text(verbatim: L("%d min planned", quest.estimate_minutes))
+              .font(.system(size: 12)).foregroundStyle(.secondary)
+          }
+        }
+        Spacer(minLength: 0)
+      }
+      .frame(height: 46)
+      HStack(spacing: 6) {
+        // Reserve both clock slots even when idle, so the track and controls
+        // never reflow as the session changes or the first minute arrives.
+        Text(verbatim: menuBarClock(active, seconds: elapsed))
+          .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          .lineLimit(1).minimumScaleFactor(0.65)
+          .frame(width: 34, alignment: .leading)
+          .opacity(active == nil ? 0 : 1)
+          .accessibilityHidden(active == nil)
+        SessionParticleTrack(sessionID: active?.id, progress: progress,
+                             cue: store.motionCue,
+                             isCounting: phase == .running && !store.engineUnavailable, animate: animate)
+        Text(verbatim: menuBarDuration(planned))
+          .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+          .lineLimit(1).minimumScaleFactor(0.65)
+          .frame(width: 34, alignment: .trailing)
+      }
+      .frame(height: 16)
+      Group {
+        if let active {
+          HStack(spacing: 22) {
+            Button { notesShown.toggle() } label: {
+              Image(systemName: "note.text").font(.system(size: 22, weight: .medium))
+                .frame(width: 42, height: 40)
+            }
+            .frame(width: 42, height: 40)
+            .accessibilityLabel("Session notes").help("Session notes")
+            .popover(isPresented: $notesShown) {
+              SessionNotes(active: active, text: store.latestNotes(for: active), onSubmit: { notesShown = false })
+            }
+            Button { store.send("pause") } label: {
+              Image(systemName: active.running ? "pause.fill" : "play.fill")
+                .font(.system(size: 29, weight: .medium))
+                .frame(width: 48, height: 40, alignment: .center)
+                .contentTransition(.identity)
+                .animation(nil, value: active.running)
+            }
+            .frame(width: 48, height: 40)
+            .accessibilityLabel(Text(L(active.running ? "Pause" : "Resume")))
+            Button { store.finish(); showMain() } label: {
+              Image(systemName: "checkmark.circle").font(.system(size: 24, weight: .medium))
+                .frame(width: 42, height: 40)
+            }
+            .frame(width: 42, height: 40)
+            .accessibilityLabel("Finish session").help("Finish session")
+          }
+          .buttonStyle(TrayControlButtonStyle()).pointingHandCursor()
+          .frame(width: 176, height: 40)
         } else if let quest {
-          Text(verbatim: L("%d min planned", quest.estimate_minutes))
-            .font(.caption).foregroundStyle(.secondary)
+          Button {
+            store.startSession(quest.id)
+            if store.strictLogging { showMain() }
+          } label: {
+            Image(systemName: "play.fill").font(.system(size: 29, weight: .medium))
+              .frame(width: 48, height: 40)
+          }
+          .buttonStyle(TrayControlButtonStyle()).pointingHandCursor()
+          .accessibilityLabel("Start").help("Start")
+          .disabled(!store.available(quest) || !store.canStart)
+          .frame(width: 48, height: 40)
+        } else if store.state?.settings.onboarded == true {
+          Button("New quest…") { store.newQuest(); showMain() }
+            .buttonStyle(TrayControlButtonStyle()).pointingHandCursor()
+            .frame(maxWidth: .infinity)
         }
       }
+      .frame(width: 268, height: 40, alignment: .center)
+      .disabled(store.busy || store.engineUnavailable || store.sheet != nil)
     }
-    Group {
-      if let active {
-        SessionControls(active: active, onFinish: showMain).id(active.id)
-      } else if let quest {
-        Button {
-          store.startSession(quest.id)
-          if store.strictLogging { showMain() }
-        } label: {
-          Label(L("Start"), systemImage: "play.fill")
-        }
-        .buttonStyle(.borderedProminent).pointingHandCursor()
-        .disabled(!store.available(quest) || !store.canStart)
-      } else if store.state?.settings.onboarded == true {
-        Button("New quest…") {
-          store.newQuest()
-          showMain()
-        }.pointingHandCursor()
-      }
-    }.disabled(store.busy || store.engineUnavailable || store.sheet != nil)
+    .frame(width: 268, height: 126, alignment: .center)
+    .onChange(of: active?.id) { _ in notesShown = false }
+    .onChange(of: presentation.expanded) { expanded in if !expanded { notesShown = false } }
+  }
+
+}
+
+// Keep the control's layout and hit area identical in every press state.
+// The system borderless style may apply its own pressed-state appearance;
+// the menu panel needs only opacity feedback, with no translation or scaling.
+private struct TrayControlButtonStyle: ButtonStyle {
+  @Environment(\.isEnabled) private var isEnabled
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .contentShape(Rectangle())
+      .opacity(isEnabled ? (configuration.isPressed ? 0.65 : 1) : 0.4)
+      .animation(nil, value: configuration.isPressed)
+      .animation(nil, value: isEnabled)
   }
 }
 
